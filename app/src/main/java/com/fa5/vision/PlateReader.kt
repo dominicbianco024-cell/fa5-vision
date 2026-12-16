@@ -63,11 +63,26 @@ class PlateReader(ctx: Context, threads: Int) : AutoCloseable {
         val cx2 = min(fw, (b.right + 0.05f * bw).toInt())
         val cy1 = max(0, (b.top + 0.30f * bh).toInt())
         val cy2 = min(fh, (b.bottom + 0.05f * bh).toInt())
+        val box = find(frame, cx1, cy1, cx2, cy2, 1).firstOrNull() ?: return null
+        return ocr(frame, box, tryMirror)
+    }
+
+    /** Finds and reads every plate (up to [maxN]) in a region of the frame, no vehicle needed. */
+    fun scan(frame: Bitmap, region: Rect, tryMirror: Boolean = false, maxN: Int = 3): List<PlateRead> {
+        val out = ArrayList<PlateRead>()
+        for (box in find(frame, max(0, region.left), max(0, region.top), min(frame.width, region.right), min(frame.height, region.bottom), maxN)) {
+            ocr(frame, box, tryMirror)?.let { out.add(it) }
+        }
+        return out
+    }
+
+    /** Stage 1: letterbox a crop to 256 and run the plate detector. Boxes come back in frame pixels. */
+    private fun find(frame: Bitmap, cx1: Int, cy1: Int, cx2: Int, cy2: Int, maxN: Int): List<Rect> {
+        val fw = frame.width
+        val fh = frame.height
         val cw = cx2 - cx1
         val ch = cy2 - cy1
-        if (cw < 16 || ch < 16) return null
-
-        // ---- stage 1: letterbox crop to 256 and find the plate ----
+        if (cw < 16 || ch < 16) return emptyList()
         val r = min(S.toFloat() / cw, S.toFloat() / ch)
         val nw = (cw * r).roundToInt()
         val nh = (ch * r).roundToInt()
@@ -86,41 +101,39 @@ class PlateReader(ctx: Context, threads: Int) : AutoCloseable {
             fb.put(2 * n + i, (p and 0xFF) * Detector.INV255)
         }
         fb.rewind()
-
-        val best = FloatArray(5) // x1,y1,x2,y2,score (in 256 space)
+        val hits = ArrayList<FloatArray>()
         OnnxTensor.createTensor(env, fb, longArrayOf(1, 3, S.toLong(), S.toLong())).use { t ->
             det.run(mapOf(detIn to t)).use { res ->
                 val o = res.get(0) as OnnxTensor
                 val rows = o.info.shape[0].toInt()
                 val f = o.floatBuffer
                 for (k in 0 until rows) {
-                    val s = f.get(k * 7 + 6)
-                    if (s >= 0.35f && s > best[4]) {
-                        best[0] = f.get(k * 7 + 1); best[1] = f.get(k * 7 + 2)
-                        best[2] = f.get(k * 7 + 3); best[3] = f.get(k * 7 + 4)
-                        best[4] = s
-                    }
+                    val sc = f.get(k * 7 + 6)
+                    if (sc >= 0.3f) hits.add(floatArrayOf(f.get(k * 7 + 1), f.get(k * 7 + 2), f.get(k * 7 + 3), f.get(k * 7 + 4), sc))
                 }
             }
         }
-        if (best[4] <= 0f) return null
+        hits.sortByDescending { it[4] }
+        val out = ArrayList<Rect>()
+        for (h in hits.take(maxN)) {
+            val px1 = (h[0] - dx) / r + cx1
+            val py1 = (h[1] - dy) / r + cy1
+            val px2 = (h[2] - dx) / r + cx1
+            val py2 = (h[3] - dy) / r + cy1
+            val pw = px2 - px1
+            val ph = py2 - py1
+            val q = Rect(max(0, (px1 - 0.06f * pw).toInt()), max(0, (py1 - 0.12f * ph).toInt()),
+                min(fw, (px2 + 0.06f * pw).toInt()), min(fh, (py2 + 0.12f * ph).toInt()))
+            if (q.width() >= 8 && q.height() >= 4) out.add(q)
+        }
+        return out
+    }
 
-        val px1 = (best[0] - dx) / r + cx1
-        val py1 = (best[1] - dy) / r + cy1
-        val px2 = (best[2] - dx) / r + cx1
-        val py2 = (best[3] - dy) / r + cy1
-        val pw = px2 - px1
-        val ph = py2 - py1
-        val qx1 = max(0, (px1 - 0.06f * pw).toInt())
-        val qx2 = min(fw, (px2 + 0.06f * pw).toInt())
-        val qy1 = max(0, (py1 - 0.12f * ph).toInt())
-        val qy2 = min(fh, (py2 + 0.12f * ph).toInt())
-        if (qx2 - qx1 < 8 || qy2 - qy1 < 4) return null
-
-        // ---- stage 2: OCR on a 128×64 RGB crop (and mirrored, if asked) ----
-        src.set(qx1, qy1, qx2, qy2)
+    /** Stage 2: OCR on a 128×64 RGB crop (and mirrored, for rear cams that flip the image). */
+    private fun ocr(frame: Bitmap, q: Rect, tryMirror: Boolean): PlateRead? {
+        src.set(q)
         dst.set(0f, 0f, OW.toFloat(), OH.toFloat())
-        val box = RectF(qx1.toFloat(), qy1.toFloat(), qx2.toFloat(), qy2.toFloat())
+        val box = RectF(q)
         pcCanvas.drawBitmap(frame, src, dst, paint)
         val a = readCrop(box)
         if (!tryMirror) return a

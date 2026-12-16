@@ -40,6 +40,9 @@ class Prefs(ctx: Context) {
     var rearUrl by str("rearUrl", "")
     var activeCam by str("activeCam", "front")      // front | rear
     var camSetupDone by bool("camSetupDone", false)
+    var lvPar by int("lvPar", -1)           // Novatek live view size option that gave the biggest picture
+    var lvTuned by bool("lvTuned", false)
+    var camButton by bool("camButton", false)  // cameras picked with the dashcam's own view button
     /** Optional HTTP commands that switch a single-stream cam's live view (filled in once known). */
     var frontCmd by str("frontCmd", "")
     var rearCmd by str("rearCmd", "")
@@ -66,8 +69,8 @@ class Prefs(ctx: Context) {
     var captureWidth by int("captureWidth", 1280)    // size frames are pulled from the stream at
 
     // ---- plates ----
-    var plateMinConf by float("plateMinConf", 0.75f)
-    var plateEveryN by int("plateEveryN", 2)
+    var plateMinConf by float("plateMinConf", 0.68f)
+    var plateEveryN by int("plateEveryN", 1)
 
     // ---- lane calibration (fractions of the frame) ----
     var laneCx by float("laneCx", 0.50f)

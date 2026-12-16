@@ -8,6 +8,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.location.Location
 import android.os.SystemClock
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -98,26 +99,43 @@ class VisionEngine(ctx: Context, private val p: Prefs, private val logger: Plate
         val every = p.plateEveryN.coerceIn(1, 6)
         if (p.platesOn && frameNo % every == 0L) {
             val tp = SystemClock.elapsedRealtime()
+            // Up to 3 vehicles per frame, least-recently-tried first, so every car gets reads.
             val cands = tracker.tracks
-                .filter { it.seenThisFrame && Labels.isVehicle(it.cls) && it.box.width() >= 0.07f * fw }
-                .sortedByDescending { it.box.width() }
-                .take(2)
+                .filter { it.seenThisFrame && Labels.isVehicle(it.cls) && it.box.width() >= 0.05f * fw }
+                .sortedWith(compareBy<Track> { lastTry[it.id] ?: 0L }.thenByDescending { it.box.width() })
+                .take(3)
             for (t in cands) {
+                lastTry[t.id] = now
                 val pr = try { plates.read(frame, t.box, tryMirror = rear) } catch (_: Throwable) { null } ?: continue
-                if (pr.text.length !in 2..8 || pr.conf < p.plateMinConf || pr.minConf < 0.35f) continue
-                t.addVote(pr, frame)
-                if (t.committed == null) {
-                    val v = t.bestVote()
-                    if (v != null && v.count >= 3) commit(t, v)
+                vote(t, pr, frame)
+            }
+            // Every 3rd pass, sweep the road band at full resolution for plates on cars the
+            // object detector missed (far away, half in frame, oncoming).
+            if ((frameNo / every) % 3 == 0L && lastPlateMs < 160) {
+                val top = (fh * 0.30f).toInt()
+                val tile = min(fw, max(256, (fh - top)))
+                val n = if (fw <= tile) 1 else ((fw + tile - 1) / tile).coerceAtMost(3)
+                val step = if (n > 1) (fw - tile) / (n - 1) else 0
+                for (i in 0 until n) {
+                    val reg = Rect(i * step, top, i * step + tile, fh)
+                    val reads = try { plates.scan(frame, reg, rear) } catch (_: Throwable) { emptyList() }
+                    for (pr in reads) {
+                        val cx = pr.box.centerX(); val cy = pr.box.centerY()
+                        val owner = tracker.tracks.firstOrNull { Labels.isVehicle(it.cls) && it.box.contains(cx, cy) }
+                        if (owner != null) vote(owner, pr, frame) else loose(pr, frame, now)
+                    }
                 }
             }
             plateMs = SystemClock.elapsedRealtime() - tp
+            lastPlateMs = plateMs
         }
         for (t in ended) {
+            lastTry.remove(t.id)
             if (t.committed != null) continue
             val v = t.bestVote() ?: continue
-            if (v.count >= 2 || v.best >= 0.92f) commit(t, v)
+            if (v.count >= 2 || v.best >= 0.85f) commit(t, v)
         }
+        loosePlates.entries.removeAll { now - it.value.first > 6000 }
 
         // ---- lead vehicle + forward collision ----
         val loc = location
@@ -167,6 +185,41 @@ class VisionEngine(ctx: Context, private val p: Prefs, private val logger: Plate
             fw, fh, views, laneL, laneR, lane?.inferredL ?: false, lane?.inferredR ?: false, off, ldw, fcw, leadTtc,
             trap, det.lastMs, plateMs, SystemClock.elapsedRealtime() - now, rear,
         )
+    }
+
+    private val lastTry = HashMap<Int, Long>()
+    private var lastPlateMs = 0L
+    private class Loose(val first: Long) { var count = 0; var sum = 0f; var best = 0f; var snap: Bitmap? = null; var done = false }
+    private val loosePlates = HashMap<String, Loose>()
+
+    private fun okRead(pr: PlateRead) = pr.text.length in 2..8 && pr.conf >= p.plateMinConf && pr.minConf >= 0.3f
+
+    private fun vote(t: Track, pr: PlateRead, frame: Bitmap) {
+        if (!okRead(pr)) return
+        t.addVote(pr, frame)
+        if (t.committed == null) {
+            val v = t.bestVote()
+            if (v != null && (v.count >= 2 || v.best >= 0.93f)) commit(t, v)
+        }
+    }
+
+    /** A plate with no tracked vehicle around it: log it once it's read twice (or once, clearly). */
+    private fun loose(pr: PlateRead, frame: Bitmap, now: Long) {
+        if (!okRead(pr)) return
+        val l = loosePlates.getOrPut(pr.text) { Loose(now) }
+        l.count++; l.sum += pr.conf
+        if (pr.conf > l.best) {
+            l.best = pr.conf
+            val b = pr.box
+            val w = b.width() * 3f; val h = b.height() * 4f
+            val x = (b.centerX() - w / 2).coerceIn(0f, frame.width - 1f).toInt()
+            val y = (b.centerY() - h / 2).coerceIn(0f, frame.height - 1f).toInt()
+            l.snap = try { Bitmap.createBitmap(frame, x, y, min(w.toInt(), frame.width - x).coerceAtLeast(1), min(h.toInt(), frame.height - y).coerceAtLeast(1)) } catch (_: Throwable) { null }
+        }
+        if (!l.done && (l.count >= 2 || l.best >= 0.9f)) {
+            l.done = true
+            logger.commit(pr.text, l.sum / l.count, l.count, "vehicle", l.snap, location)
+        }
     }
 
     private fun commit(t: Track, v: Vote) {

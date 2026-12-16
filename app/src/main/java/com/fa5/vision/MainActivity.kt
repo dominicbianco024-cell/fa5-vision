@@ -325,6 +325,8 @@ class MainActivity : Activity() {
                     overlay.status = "${src.label}  $msg"
                     overlay.live = msg.startsWith("LIVE") || msg.startsWith("Playing")
                     if (overlay.live) lastLive = SystemClock.elapsedRealtime()
+                    if (overlay.live && !p.lvTuned && !tuning && previewUrl == null && p.sourceType == "rtsp" && StreamScanner.novatekHost != null)
+                        main.postDelayed({ if (running && !p.lvTuned) tuneLiveView() }, 4000)
                     overlay.invalidate()
                 }
             }
@@ -339,12 +341,22 @@ class MainActivity : Activity() {
             p.rear -> p.rearCmd
             else -> p.frontCmd
         }
-        if ((p.sourceType == "rtsp" || p.sourceType == "mjpeg") && (p.novatekWake || switchCmd.isNotEmpty())) {
+        if ((p.sourceType == "rtsp" || p.sourceType == "mjpeg") && (p.novatekWake || switchCmd.isNotEmpty() || p.lvPar >= 0)) {
             Thread {
-                if (switchCmd.isNotEmpty()) {
+                val nv = Novatek.parse(switchCmd)
+                if (nv != null) {
+                    // Novatek: pauses recording if the cam refuses the change, then restarts live view.
+                    val st = Novatek.change(nv.first, nv.second, nv.third)
+                    if (st != null && st < 0) main.post { toast("Dashcam refused view ${nv.third + 1} (code $st)") }
+                    try { Thread.sleep(700) } catch (_: InterruptedException) { }
+                } else if (switchCmd.isNotEmpty()) {
                     val r = StreamScanner.httpGet(switchCmd, 2000)
                     StreamDebug.add("Switch command $switchCmd → ${r?.replace(Regex("\\s+"), " ")?.take(200) ?: "no reply"}")
                     try { Thread.sleep(800) } catch (_: InterruptedException) { }
+                }
+                val host = Uri.parse(url).host
+                if (host != null && !tuning && p.lvPar >= 0 && lvApplied != p.lvPar && previewUrl == null && StreamScanner.novatekHost != null) {
+                    Novatek.change(host, Novatek.LIVEVIEW_SIZE, p.lvPar); lvApplied = p.lvPar
                 }
                 if (p.novatekWake) Uri.parse(url).host?.let { StreamScanner.httpGet("http://$it/?custom=1&cmd=2015&par=1", 1200) }
                 main.post { if (source === src && running) src.start() }
@@ -359,6 +371,8 @@ class MainActivity : Activity() {
     }
 
     private fun onVideoSize(w: Int, h: Int) {
+        lastSize = w to h
+        sizeLatch?.countDown()
         main.post {
             videoW = w; videoH = h
             layoutVideo()
@@ -417,6 +431,7 @@ class MainActivity : Activity() {
         wizPanel.addView(bigBtn("THIS IS FRONT", true) { wizPick("front") })
         wizPanel.addView(bigBtn("THIS IS REAR", true) { wizPick("rear") })
         wizPanel.addView(bigBtn("SKIP (CABIN)", false) { wizPick("skip") })
+        wizPanel.addView(bigBtn("USE CAM'S BUTTON", false) { wizPick("button") })
         videoBox.addView(wizPanel, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM))
         videoBox.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> layoutVideo() }
 
@@ -599,7 +614,7 @@ class MainActivity : Activity() {
             "Find dashcam automatically (recommended)",
             "Camera setup — pick FRONT and REAR",
             "Stream debug (send Claude a photo of this)",
-            "Scan dashcam Wi-Fi for live stream",
+            "Sharpest live view (re-test dashcam quality)",
             "Enter stream URL (rtsp:// or http://)",
             "USB / head-unit camera",
             "Video file (SD card / USB drive)",
@@ -611,7 +626,7 @@ class MainActivity : Activity() {
                     0 -> handleIntent(Intent(ACTION_FIND))
                     1 -> cameraSetup()
                     2 -> showDebug()
-                    3 -> runScan()
+                    3 -> { p.lvTuned = false; tuneLiveView() }
                     4 -> enterUrl()
                     5 -> pickCamera()
                     6 -> pickFile()
@@ -881,6 +896,11 @@ class MainActivity : Activity() {
         p.activeCam = if (p.rear) "front" else "rear"
         refreshButtons()
         val net = p.sourceType == "rtsp" || p.sourceType == "mjpeg"
+        if (net && p.camButton) {
+            engine?.let { e -> wh.post { e.reset() } }
+            toast(if (p.rear) "REAR mode — set the dashcam's button to the rear camera" else "FRONT mode — set the dashcam's button to the front camera")
+            return
+        }
         if (net && p.rear && p.rearUrl.isEmpty() && p.rearCmd.isEmpty()) {
             toast("REAR mode on. The F17 only gave one stream, so if the picture didn't change, " +
                 "switch the view on the F17 itself — or send Claude the Stream debug screen to wire this button to it.")
@@ -926,6 +946,20 @@ class MainActivity : Activity() {
 
     private fun wizPick(role: String) {
         val f = wizList.getOrNull(wizIdx) ?: return
+        if (role == "button") {
+            // Leave the cameras to the dashcam's own view button; the app just follows along.
+            p.camButton = true
+            p.streamUrl = f.url; p.frontCmd = ""; p.rearCmd = ""; p.rearUrl = ""
+            previewUrl = null; previewCmd = ""
+            wizPanel.visibility = View.GONE
+            p.sourceType = if (p.streamUrl.startsWith("http", true)) "mjpeg" else "rtsp"
+            p.camSetupDone = true; p.activeCam = "front"
+            candidates = emptyList(); refreshButtons()
+            toast("Set. Press the dashcam's view button to pick what shows, then tap VIEW here when it's on the rear camera.")
+            startSource()
+            return
+        }
+        p.camButton = false
         when (role) {
             "front" -> { p.streamUrl = f.url; p.frontCmd = f.cmd; wizFront = true }
             "rear" -> {
@@ -993,6 +1027,57 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this, DLG).setTitle("Camera switch commands").setView(col)
             .setPositiveButton("Save") { _, _ -> p.frontCmd = ef.text.toString().trim(); p.rearCmd = er.text.toString().trim() }
             .setNegativeButton("Cancel", null).show()
+    }
+
+    // ------------------------------------------------------------------ live view quality
+
+    @Volatile private var sizeLatch: java.util.concurrent.CountDownLatch? = null
+    @Volatile private var lastSize = 0 to 0
+    @Volatile private var tuning = false
+    private var lvApplied = -1
+
+    /**
+     * Novatek cams send a small live view (often 640×360) by default. Try each live view size the
+     * cam offers, measure what actually arrives, keep the biggest. Runs once by itself.
+     */
+    private fun tuneLiveView() {
+        val host = Uri.parse(p.currentUrl()).host
+        if (tuning || host == null || p.sourceType != "rtsp") return
+        tuning = true
+        setStatus("Testing dashcam live view sizes for the sharpest picture…")
+        Thread {
+            val orig = Novatek.current(host, Novatek.LIVEVIEW_SIZE)
+            val start = videoW to videoH
+            val got = ArrayList<Triple<Int, Int, Int>>()
+            var refused = 0
+            for (par in 0..5) {
+                if (!running) break
+                val st = Novatek.change(host, Novatek.LIVEVIEW_SIZE, par)
+                if (st != null && st < 0) { if (++refused >= 3 && got.isEmpty()) break; continue }
+                val latch = java.util.concurrent.CountDownLatch(1)
+                lastSize = 0 to 0; sizeLatch = latch
+                main.post { lvApplied = par; startSource() }
+                latch.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                sizeLatch = null
+                val (w, h) = lastSize
+                StreamDebug.add("Live view size par=$par → ${w}×$h")
+                if (w > 0) got.add(Triple(par, w, h))
+            }
+            val best = got.maxByOrNull { it.second * it.third }
+            val keep = best?.first ?: orig
+            if (keep != null) { Novatek.change(host, Novatek.LIVEVIEW_SIZE, keep); lvApplied = keep }
+            p.lvPar = best?.first ?: -1
+            p.lvTuned = true
+            main.post {
+                tuning = false
+                startSource()
+                toast(when {
+                    best == null -> "This dashcam only sends ${start.first}×${start.second} live — no bigger size offered"
+                    best.second * best.third > start.first * start.second -> "Live view upgraded: ${start.first}×${start.second} → ${best.second}×${best.third}"
+                    else -> "Already the sharpest live view: ${best.second}×${best.third}"
+                })
+            }
+        }.start()
     }
 
     // ------------------------------------------------------------------ jump to CarPlay
