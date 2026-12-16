@@ -94,6 +94,7 @@ class MainActivity : Activity() {
     private var wizRear = false
     /** While the camera-setup wizard runs, the stream being previewed. */
     private var previewUrl: String? = null
+    private var previewCmd = ""
     private var lastRearBeep = 0L
     private val d: Float get() = resources.displayMetrics.density
 
@@ -102,6 +103,10 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         p = Prefs(this)
+        if (p.sp.getInt("setupVersion", 1) < 2) {
+            if (p.rearUrl.isEmpty() && p.rearCmd.isEmpty()) p.camSetupDone = false
+            p.sp.edit().putInt("setupVersion", 2).apply()
+        }
         camWifi = CamWifi(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         logger = PlateLogger(this)
@@ -329,7 +334,8 @@ class MainActivity : Activity() {
         wh.post { engine?.reset() }
         val url = previewUrl ?: p.currentUrl()
         val switchCmd = when {
-            previewUrl != null || p.rearUrl.isNotEmpty() -> ""
+            previewUrl != null -> previewCmd
+            p.rearUrl.isNotEmpty() -> ""
             p.rear -> p.rearCmd
             else -> p.frontCmd
         }
@@ -337,7 +343,8 @@ class MainActivity : Activity() {
             Thread {
                 if (switchCmd.isNotEmpty()) {
                     val r = StreamScanner.httpGet(switchCmd, 2000)
-                    StreamDebug.add("Switch command $switchCmd → ${r?.take(200) ?: "no reply"}")
+                    StreamDebug.add("Switch command $switchCmd → ${r?.replace(Regex("\\s+"), " ")?.take(200) ?: "no reply"}")
+                    try { Thread.sleep(800) } catch (_: InterruptedException) { }
                 }
                 if (p.novatekWake) Uri.parse(url).host?.let { StreamScanner.httpGet("http://$it/?custom=1&cmd=2015&par=1", 1200) }
                 main.post { if (source === src && running) src.start() }
@@ -896,8 +903,10 @@ class MainActivity : Activity() {
     }
 
     private fun startCamWizard(list: List<StreamScanner.Found>) {
-        wizList = list.take(4)
+        wizList = list.take(6)
         wizIdx = 0
+        p.frontCmd = ""
+        p.rearCmd = ""
         wizFront = false
         wizRear = false
         wizPanel.visibility = View.VISIBLE
@@ -908,15 +917,21 @@ class MainActivity : Activity() {
         if (wizIdx >= wizList.size) { finishWizard(); return }
         val f = wizList[wizIdx]
         previewUrl = f.url
-        wizText.text = "Camera ${wizIdx + 1} of ${wizList.size}: which view is this?\n${f.url}"
+        previewCmd = f.cmd
+        wizText.text = if (f.cmd.isNotEmpty())
+            "F17 view ${wizIdx + 1} of ${wizList.size}: which camera is this?\n(give it a few seconds to switch)"
+        else "Camera ${wizIdx + 1} of ${wizList.size}: which view is this?\n${f.url}"
         startSource()
     }
 
     private fun wizPick(role: String) {
         val f = wizList.getOrNull(wizIdx) ?: return
         when (role) {
-            "front" -> { p.streamUrl = f.url; wizFront = true }
-            "rear" -> { p.rearUrl = f.url; wizRear = true }
+            "front" -> { p.streamUrl = f.url; p.frontCmd = f.cmd; wizFront = true }
+            "rear" -> {
+                if (f.cmd.isNotEmpty()) { p.rearCmd = f.cmd; p.rearUrl = "" } else p.rearUrl = f.url
+                wizRear = true
+            }
         }
         wizIdx++
         if (wizFront && wizRear) finishWizard() else wizStep()
@@ -924,6 +939,8 @@ class MainActivity : Activity() {
 
     private fun finishWizard() {
         previewUrl = null
+        previewCmd = ""
+        if (!wizFront && wizList.firstOrNull()?.cmd?.isNotEmpty() == true) p.frontCmd = wizList[0].cmd
         wizPanel.visibility = View.GONE
         if (!wizFront) p.streamUrl = wizList.firstOrNull { it.url != p.rearUrl }?.url ?: wizList.firstOrNull()?.url ?: ""
         p.sourceType = if (p.streamUrl.startsWith("http", true)) "mjpeg" else "rtsp"
@@ -931,7 +948,11 @@ class MainActivity : Activity() {
         p.activeCam = "front"
         candidates = emptyList()
         refreshButtons()
-        toast("Front: ${p.streamUrl.ifEmpty { "—" }}\nRear: ${p.rearUrl.ifEmpty { "not set (single stream)" }}")
+        toast(when {
+            p.rearCmd.isNotEmpty() -> "Front and rear set. Tap VIEW to switch."
+            p.rearUrl.isNotEmpty() -> "Front: ${p.streamUrl}\nRear: ${p.rearUrl}"
+            else -> "Front set. No rear picked — run SRC → Camera setup again to add it."
+        })
         startSource()
     }
 
@@ -1133,6 +1154,15 @@ class MainActivity : Activity() {
                 when {
                     candidates.isEmpty() -> setStatus("On the dashcam Wi-Fi, but no video stream answered — SRC → Stream debug")
                     !p.camSetupDone && videos.size >= 2 -> startCamWizard(videos)
+                    !p.camSetupDone && videos.size == 1 && StreamScanner.novatekHost != null &&
+                        (StreamScanner.novatekCmds.isEmpty() || 3028 in StreamScanner.novatekCmds) -> {
+                        // One stream that the cam switches between cameras: walk through its views.
+                        val host = StreamScanner.novatekHost
+                        val base = videos[0].url
+                        startCamWizard((0..5).map {
+                            StreamScanner.Found(base, "rtsp", "view ${it + 1}", "http://$host/?custom=1&cmd=3028&par=$it")
+                        })
+                    }
                     else -> {
                         if (videos.size <= 1) p.camSetupDone = true
                         useCandidate(candidates[0])

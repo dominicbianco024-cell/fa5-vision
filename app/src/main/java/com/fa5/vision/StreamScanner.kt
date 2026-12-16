@@ -14,7 +14,12 @@ import java.net.URL
  * Probes the gateway + common dashcam IPs for RTSP (DESCRIBE → 200 + video SDP) and HTTP MJPEG.
  */
 object StreamScanner {
-    class Found(val url: String, val kind: String, val note: String)
+    /** [cmd]: HTTP command to send first (e.g. Novatek PIP style) so this stream shows a given camera. */
+    class Found(val url: String, val kind: String, val note: String, val cmd: String = "")
+
+    /** Set when the cam answers like a Novatek (single stream; live view switched with cmd 3028). */
+    @Volatile var novatekHost: String? = null
+    @Volatile var novatekCmds: Set<Int> = emptySet()
 
     private val HOSTS = listOf(
         "192.168.1.254", "192.168.0.1", "192.168.169.1", "192.168.42.1", "192.168.1.1",
@@ -60,6 +65,8 @@ object StreamScanner {
         val found = ArrayList<Found>()
         val hosts = LinkedHashSet<String>().apply { addAll(gateways(ctx)); addAll(HOSTS) }
         StreamDebug.add("=== Stream scan. Gateways: ${gateways(ctx).joinToString()}")
+        novatekHost = null
+        novatekCmds = emptySet()
         for (host in hosts) {
             progress("Checking $host…")
             val ports = listOf(554, 8554, 80, 8192, 8080, 8081, 3333, 6035, 7777, 9001)
@@ -89,6 +96,7 @@ object StreamScanner {
                         if (seenSdp.add(key)) {
                             found.add(Found(url, "rtsp", "video stream"))
                             StreamDebug.add("FOUND $url\n" + r.second.trim())
+                            if (r.second.contains("Nvt", ignoreCase = true)) novatekHost = host
                             hits++
                         }
                     } else if (r.first == 401) {
@@ -134,6 +142,14 @@ object StreamScanner {
         )
         for ((name, u) in probes) {
             val r = httpGet(u, 1500) ?: continue
+            if (name == "Novatek commands") {
+                val cmds = Regex("<Cmd>\\s*(\\d+)\\s*</Cmd>").findAll(r).mapNotNull { it.groupValues[1].toIntOrNull() }.toSet()
+                if (cmds.isNotEmpty()) {
+                    novatekCmds = cmds
+                    novatekHost = host
+                    StreamDebug.add("Novatek: ${cmds.size} commands" + if (3028 in cmds) " (has 3028 PIP style = camera switch)" else " (no 3028)")
+                }
+            }
             val txt = r.replace(Regex("\\s+"), " ").take(700)
             if (txt.isNotBlank()) StreamDebug.add("$name: $txt")
         }
