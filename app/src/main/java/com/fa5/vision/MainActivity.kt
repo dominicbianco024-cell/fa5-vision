@@ -86,6 +86,15 @@ class MainActivity : Activity() {
     private var srcStartedAt = 0L
     private var lastLive = 0L
     private var lastAutoScan = -60_000L
+    private lateinit var wizPanel: LinearLayout
+    private lateinit var wizText: TextView
+    private var wizList: List<StreamScanner.Found> = emptyList()
+    private var wizIdx = 0
+    private var wizFront = false
+    private var wizRear = false
+    /** While the camera-setup wizard runs, the stream being previewed. */
+    private var previewUrl: String? = null
+    private var lastRearBeep = 0L
     private val d: Float get() = resources.displayMetrics.density
 
     // ------------------------------------------------------------------ lifecycle
@@ -256,7 +265,9 @@ class MainActivity : Activity() {
         val loc = location
         overlay.mph = if (loc != null && loc.hasSpeed()) loc.speed * 2.23694f else Float.NaN
         if (p.sound) {
-            if (r.fcw && now - lastFcwBeep > 1200) {
+            if (r.fcw && r.rear) {
+                if (now - lastRearBeep > 3000) { tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 200); lastRearBeep = now }
+            } else if (r.fcw && now - lastFcwBeep > 1200) {
                 tone?.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 350); lastFcwBeep = now
             } else if (r.ldw != 0 && now - lastLdwBeep > 2500) {
                 tone?.startTone(ToneGenerator.TONE_PROP_BEEP2, 250); lastLdwBeep = now
@@ -271,8 +282,16 @@ class MainActivity : Activity() {
         stopSource()
         val maxW = { p.captureWidth }
         val src: FrameSource? = when (p.sourceType) {
-            "rtsp" -> if (p.streamUrl.startsWith("rtsp", true)) ExoRtspSource(this, vs, p.streamUrl, p.forceTcp, maxW, ::onVideoSize) else null
-            "mjpeg" -> if (p.streamUrl.startsWith("http", true)) MjpegSource(p.streamUrl, mjpegView, ::onVideoSize) else null
+            "rtsp", "mjpeg" -> {
+                val url = previewUrl ?: p.currentUrl()
+                when {
+                    url.startsWith("http", true) -> MjpegSource(url, mjpegView, ::onVideoSize)
+                    url.startsWith("rtsp", true) ->
+                        if (p.rtspEngine == "exo") ExoRtspSource(this, vs, url, p.forceTcp, maxW, ::onVideoSize)
+                        else RtspLiteSource(vs, url, p.forceTcp, maxW, ::onVideoSize)
+                    else -> null
+                }
+            }
             "camera" ->
                 if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
                     CameraSource(this, vs, p.cameraId, maxW, ::onVideoSize)
@@ -285,6 +304,11 @@ class MainActivity : Activity() {
         videoView.visibility = if (isMjpeg) View.INVISIBLE else View.VISIBLE
         overlay.result = null
         overlay.live = false
+        overlay.view = when {
+            previewUrl != null -> "SETUP"
+            p.rear -> "REAR"
+            else -> "FRONT"
+        }
         if (src == null) {
             overlay.status = if (p.sourceType == "camera") "Camera permission needed — SRC → camera" else "No source — tap SRC"
             overlay.invalidate()
@@ -303,10 +327,19 @@ class MainActivity : Activity() {
         source = src
         srcStartedAt = SystemClock.elapsedRealtime()
         wh.post { engine?.reset() }
-        val url = p.streamUrl
-        if (p.sourceType == "rtsp" && p.novatekWake) {
+        val url = previewUrl ?: p.currentUrl()
+        val switchCmd = when {
+            previewUrl != null || p.rearUrl.isNotEmpty() -> ""
+            p.rear -> p.rearCmd
+            else -> p.frontCmd
+        }
+        if ((p.sourceType == "rtsp" || p.sourceType == "mjpeg") && (p.novatekWake || switchCmd.isNotEmpty())) {
             Thread {
-                Uri.parse(url).host?.let { StreamScanner.httpGet("http://$it/?custom=1&cmd=2015&par=1", 1200) }
+                if (switchCmd.isNotEmpty()) {
+                    val r = StreamScanner.httpGet(switchCmd, 2000)
+                    StreamDebug.add("Switch command $switchCmd → ${r?.take(200) ?: "no reply"}")
+                }
+                if (p.novatekWake) Uri.parse(url).host?.let { StreamScanner.httpGet("http://$it/?custom=1&cmd=2015&par=1", 1200) }
                 main.post { if (source === src && running) src.start() }
             }.start()
         } else src.start()
@@ -360,6 +393,24 @@ class MainActivity : Activity() {
         logPanel = buildLogPanel()
         logPanel.visibility = View.GONE
         videoBox.addView(logPanel, FrameLayout.LayoutParams((360 * d).toInt(), MATCH_PARENT, Gravity.END))
+        wizPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.argb(225, 8, 8, 10))
+            val pd = (12 * d).toInt()
+            setPadding(pd, pd, pd, pd)
+            visibility = View.GONE
+            isClickable = true
+        }
+        wizText = TextView(this).apply {
+            textSize = 17f; setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+        }
+        wizPanel.addView(wizText, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        wizPanel.addView(bigBtn("THIS IS FRONT", true) { wizPick("front") })
+        wizPanel.addView(bigBtn("THIS IS REAR", true) { wizPick("rear") })
+        wizPanel.addView(bigBtn("SKIP (CABIN)", false) { wizPick("skip") })
+        videoBox.addView(wizPanel, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM))
         videoBox.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> layoutVideo() }
 
         val bar = LinearLayout(this).apply {
@@ -370,6 +421,7 @@ class MainActivity : Activity() {
         }
         root.addView(bar, LinearLayout.LayoutParams((92 * d).toInt(), MATCH_PARENT))
         addBtn(bar, "src", "SRC") { showSourceDialog() }
+        addBtn(bar, "view", "VIEW\nFRONT") { toggleView() }
         addBtn(bar, "obj", "OBJ") { p.showObjects = !p.showObjects; refreshButtons() }
         addBtn(bar, "lane", "LANE") { p.showLanes = !p.showLanes; refreshButtons() }
         addBtn(bar, "plate", "PLATE") { p.platesOn = !p.platesOn; refreshButtons() }
@@ -410,12 +462,27 @@ class MainActivity : Activity() {
         buttons["src"]?.background = bg(null)
         buttons["set"]?.background = bg(null)
         buttons["cp"]?.background = bg(null)
+        buttons["view"]?.background = bg(null)
+        buttons["view"]?.text = if (p.rear) "VIEW\nREAR" else "VIEW\nFRONT"
         buttons["log"]?.background = bg(if (logPanel.visibility == View.VISIBLE) true else null)
         buttons["obj"]?.background = bg(p.showObjects)
         buttons["lane"]?.background = bg(p.showLanes)
         buttons["plate"]?.background = bg(p.platesOn)
         val n = logger.count()
         buttons["log"]?.text = if (n > 0) "LOG\n$n" else "LOG"
+    }
+
+    private fun bigBtn(label: String, accent: Boolean, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        textSize = 17f
+        typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+        setTextColor(Color.WHITE)
+        gravity = Gravity.CENTER
+        val ph = (18 * d).toInt(); val pv = (14 * d).toInt()
+        setPadding(ph, pv, ph, pv)
+        background = bg(if (accent) true else null)
+        setOnClickListener { onClick() }
+        layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { setMargins((10 * d).toInt(), 0, 0, 0) }
     }
 
     private fun smallBtn(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
@@ -523,6 +590,8 @@ class MainActivity : Activity() {
     private fun showSourceDialog() {
         val items = arrayOf(
             "Find dashcam automatically (recommended)",
+            "Camera setup — pick FRONT and REAR",
+            "Stream debug (send Claude a photo of this)",
             "Scan dashcam Wi-Fi for live stream",
             "Enter stream URL (rtsp:// or http://)",
             "USB / head-unit camera",
@@ -533,11 +602,13 @@ class MainActivity : Activity() {
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> handleIntent(Intent(ACTION_FIND))
-                    1 -> runScan()
-                    2 -> enterUrl()
-                    3 -> pickCamera()
-                    4 -> pickFile()
-                    5 -> openWifi()
+                    1 -> cameraSetup()
+                    2 -> showDebug()
+                    3 -> runScan()
+                    4 -> enterUrl()
+                    5 -> pickCamera()
+                    6 -> pickFile()
+                    7 -> openWifi()
                 }
             }.show()
     }
@@ -598,7 +669,7 @@ class MainActivity : Activity() {
     private fun useUrl(raw: String) {
         val url = raw.trim()
         if (url.isEmpty()) return
-        p.streamUrl = url
+        if (p.rear) p.rearUrl = url else p.streamUrl = url
         p.sourceType = if (url.startsWith("http", true)) "mjpeg" else "rtsp"
         startSource()
     }
@@ -707,6 +778,12 @@ class MainActivity : Activity() {
             if (camWifi.network != null) autoScan() else ensureLink()
         }
         toggle(col, "Force RTSP over TCP (try this if video freezes)", p.forceTcp) { p.forceTcp = it }
+        toggle(col, "Use backup RTSP player (ExoPlayer)", p.rtspEngine == "exo") { p.rtspEngine = if (it) "exo" else "lite" }
+
+        header(col, "CAMERAS")
+        note(col, "Front: " + p.streamUrl.ifEmpty { "not set" } + "\nRear: " + p.rearUrl.ifEmpty { "not set (single stream)" })
+        button(col, "Camera setup — pick FRONT and REAR") { dlgRef?.dismiss(); cameraSetup() }
+        button(col, "Camera switch commands (advanced)") { editSwitchCommands() }
         toggle(col, "Send Novatek live-view wake command", p.novatekWake) { p.novatekWake = it }
 
         header(col, "STARTUP")
@@ -788,6 +865,113 @@ class MainActivity : Activity() {
             rb.setOnCheckedChangeListener { _, c -> if (c) onChange(o) }
         }
         col.addView(rg)
+    }
+
+    // ------------------------------------------------------------------ front / rear
+
+    private fun toggleView() {
+        if (previewUrl != null) return
+        p.activeCam = if (p.rear) "front" else "rear"
+        refreshButtons()
+        val net = p.sourceType == "rtsp" || p.sourceType == "mjpeg"
+        if (net && p.rear && p.rearUrl.isEmpty() && p.rearCmd.isEmpty()) {
+            toast("REAR mode on. The F17 only gave one stream, so if the picture didn't change, " +
+                "switch the view on the F17 itself — or send Claude the Stream debug screen to wire this button to it.")
+        }
+        if (net || p.sourceType == "camera" || p.sourceType == "file") startSource()
+    }
+
+    private fun cameraSetup() {
+        p.camSetupDone = false
+        p.rearUrl = ""
+        p.streamUrl = ""
+        p.activeCam = "front"
+        p.sourceType = "rtsp"
+        p.autoConnect = true
+        lastAutoScan = -60_000L
+        pickerShown = false
+        refreshButtons()
+        stopSource()
+        if (camWifi.network != null) autoScan() else ensureLink()
+    }
+
+    private fun startCamWizard(list: List<StreamScanner.Found>) {
+        wizList = list.take(4)
+        wizIdx = 0
+        wizFront = false
+        wizRear = false
+        wizPanel.visibility = View.VISIBLE
+        wizStep()
+    }
+
+    private fun wizStep() {
+        if (wizIdx >= wizList.size) { finishWizard(); return }
+        val f = wizList[wizIdx]
+        previewUrl = f.url
+        wizText.text = "Camera ${wizIdx + 1} of ${wizList.size}: which view is this?\n${f.url}"
+        startSource()
+    }
+
+    private fun wizPick(role: String) {
+        val f = wizList.getOrNull(wizIdx) ?: return
+        when (role) {
+            "front" -> { p.streamUrl = f.url; wizFront = true }
+            "rear" -> { p.rearUrl = f.url; wizRear = true }
+        }
+        wizIdx++
+        if (wizFront && wizRear) finishWizard() else wizStep()
+    }
+
+    private fun finishWizard() {
+        previewUrl = null
+        wizPanel.visibility = View.GONE
+        if (!wizFront) p.streamUrl = wizList.firstOrNull { it.url != p.rearUrl }?.url ?: wizList.firstOrNull()?.url ?: ""
+        p.sourceType = if (p.streamUrl.startsWith("http", true)) "mjpeg" else "rtsp"
+        p.camSetupDone = true
+        p.activeCam = "front"
+        candidates = emptyList()
+        refreshButtons()
+        toast("Front: ${p.streamUrl.ifEmpty { "—" }}\nRear: ${p.rearUrl.ifEmpty { "not set (single stream)" }}")
+        startSource()
+    }
+
+    private fun showDebug() {
+        val tv = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            setTextColor(Color.rgb(190, 255, 200))
+            text = StreamDebug.dump().ifEmpty { "Nothing logged yet. Run SRC → Find dashcam, then come back." }
+            setTextIsSelectable(true)
+            val pd = (10 * d).toInt(); setPadding(pd, pd, pd, pd)
+        }
+        val sv = ScrollView(this).apply { addView(tv); setBackgroundColor(Color.rgb(8, 10, 8)) }
+        val head = "FA5 Vision ${try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { "?" }}" +
+            "  ·  view ${p.activeCam}  ·  front ${p.streamUrl.ifEmpty { "-" }}  ·  rear ${p.rearUrl.ifEmpty { "-" }}  ·  player ${p.rtspEngine}"
+        val dlg = AlertDialog.Builder(this, DLG).setTitle("Stream debug").setMessage(head).setView(sv)
+            .setPositiveButton("Close", null)
+            .setNeutralButton("Refresh", null)
+            .setNegativeButton("Rescan cam") { _, _ -> lastAutoScan = -60_000L; StreamDebug.clear(); if (camWifi.network != null) autoScan() else ensureLink() }
+            .create()
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+                tv.text = StreamDebug.dump()
+                sv.post { sv.fullScroll(View.FOCUS_DOWN) }
+            }
+            sv.post { sv.fullScroll(View.FOCUS_DOWN) }
+        }
+        dlg.show()
+        dlg.window?.setLayout((resources.displayMetrics.widthPixels * 0.92f).toInt(), (resources.displayMetrics.heightPixels * 0.92f).toInt())
+    }
+
+    private fun editSwitchCommands() {
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; val pd = (18 * d).toInt(); setPadding(pd, (6 * d).toInt(), pd, 0) }
+        note(col, "Only for cams that send one stream and switch it on command. Full URLs, e.g. http://192.168.1.254/?custom=1&cmd=…&par=…")
+        val ef = EditText(this).apply { hint = "FRONT command URL"; setText(p.frontCmd); setTextColor(Color.WHITE); textSize = 13f }
+        val er = EditText(this).apply { hint = "REAR command URL"; setText(p.rearCmd); setTextColor(Color.WHITE); textSize = 13f }
+        col.addView(ef); col.addView(er)
+        AlertDialog.Builder(this, DLG).setTitle("Camera switch commands").setView(col)
+            .setPositiveButton("Save") { _, _ -> p.frontCmd = ef.text.toString().trim(); p.rearCmd = er.text.toString().trim() }
+            .setNegativeButton("Cancel", null).show()
     }
 
     // ------------------------------------------------------------------ jump to CarPlay
@@ -917,7 +1101,8 @@ class MainActivity : Activity() {
     private fun onLinkUp() {
         overlay.net = (camWifi.boundSsid ?: p.camSsid) + if (camWifi.dualWifi) " + hotspot" else ""
         if (source != null && overlay.live) return
-        if (p.streamUrl.isEmpty()) autoScan() else if (source == null) startSource()
+        // First connect (or after "Camera setup"): scan once to find front/rear streams.
+        if (p.streamUrl.isEmpty() || !p.camSetupDone) autoScan() else if (source == null) startSource()
     }
 
     /** Probe the cam for its stream and use the best one. */
@@ -944,13 +1129,22 @@ class MainActivity : Activity() {
                     }
                 }
                 candIdx = 0
-                if (candidates.isNotEmpty()) useCandidate(candidates[0])
-                else setStatus("On the dashcam Wi-Fi, but no video stream answered — SRC → Enter URL")
+                val videos = found.filter { it.note == "video stream" }.ifEmpty { found.filter { it.kind == "mjpeg" } }
+                when {
+                    candidates.isEmpty() -> setStatus("On the dashcam Wi-Fi, but no video stream answered — SRC → Stream debug")
+                    !p.camSetupDone && videos.size >= 2 -> startCamWizard(videos)
+                    else -> {
+                        if (videos.size <= 1) p.camSetupDone = true
+                        useCandidate(candidates[0])
+                    }
+                }
             }
         }.start()
     }
 
     private fun useCandidate(f: StreamScanner.Found) {
+        p.activeCam = "front"
+        refreshButtons()
         p.streamUrl = f.url
         p.sourceType = if (f.kind == "mjpeg") "mjpeg" else "rtsp"
         startSource()
@@ -958,12 +1152,13 @@ class MainActivity : Activity() {
 
     /** If a stream won't go live, try the next candidate, then rescan. */
     private fun checkWatchdog() {
-        if (!autoMode() || scanning || linkBusy || camWifi.network == null) return
+        if (!autoMode() || scanning || linkBusy || previewUrl != null || camWifi.network == null) return
         if (!camWifi.isAlive()) { ensureLink(); return }
         val now = SystemClock.elapsedRealtime()
         if (overlay.live) { lastLive = now; return }
         if (source == null) { if (p.streamUrl.isEmpty()) autoScan() else startSource(); return }
         if (now - maxOf(srcStartedAt, lastLive) < 15_000) return
+        if (p.camSetupDone && p.streamUrl.isNotEmpty()) return // known stream: the player keeps retrying on its own
         if (candIdx + 1 < candidates.size) {
             candIdx++
             useCandidate(candidates[candIdx])

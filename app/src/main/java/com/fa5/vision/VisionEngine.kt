@@ -28,6 +28,8 @@ class FrameResult(
     val leadTtc: Float,
     val trap: FloatArray?,
     val detMs: Long, val plateMs: Long, val totalMs: Long,
+    /** Frame came from the rear camera: no lanes; [fcw] means "closing in from behind". */
+    val rear: Boolean = false,
 )
 
 /** Runs the whole per-frame pipeline. Call only from the vision thread. */
@@ -50,6 +52,7 @@ class VisionEngine(ctx: Context, private val p: Prefs, private val logger: Plate
 
     fun process(frame: Bitmap): FrameResult {
         val now = SystemClock.elapsedRealtime()
+        val rear = p.rear
         val ds = p.detSize()
         val dw = ds[0]
         val dh = ds[1]
@@ -75,13 +78,13 @@ class VisionEngine(ctx: Context, private val p: Prefs, private val logger: Plate
         frameNo++
 
         // ---- objects ----
-        val wantDet = p.showObjects || p.platesOn || p.fcw
+        val wantDet = p.showObjects || p.platesOn || p.fcw || rear
         val dets = if (wantDet) det.detect(px, dw, dh, p.detConf, r, dx.toFloat(), dy.toFloat()) else emptyList()
         val ended = tracker.update(dets, now)
 
         // ---- lanes ----
         var lane: LaneResult? = null
-        if (p.showLanes || p.ldw || p.showCalib) {
+        if (!rear && (p.showLanes || p.ldw || p.showCalib)) {
             lane = lanes.process(px, dw, dh, RectF(dx.toFloat(), dy.toFloat(), (dx + nw).toFloat(), (dy + nh).toFloat()), p, now)
         }
         fun toFrame(a: FloatArray?): FloatArray? =
@@ -100,7 +103,7 @@ class VisionEngine(ctx: Context, private val p: Prefs, private val logger: Plate
                 .sortedByDescending { it.box.width() }
                 .take(2)
             for (t in cands) {
-                val pr = try { plates.read(frame, t.box) } catch (_: Throwable) { null } ?: continue
+                val pr = try { plates.read(frame, t.box, tryMirror = rear) } catch (_: Throwable) { null } ?: continue
                 if (pr.text.length !in 2..8 || pr.conf < p.plateMinConf || pr.minConf < 0.35f) continue
                 t.addVote(pr, frame)
                 if (t.committed == null) {
@@ -126,17 +129,21 @@ class VisionEngine(ctx: Context, private val p: Prefs, private val logger: Plate
             val y = t.box.bottom
             val lo: Float
             val hi: Float
-            if (laneL != null && laneR != null) {
+            if (!rear && laneL != null && laneR != null) {
                 lo = xAt(laneL, y); hi = xAt(laneR, y)
             } else {
-                val c = p.laneCx * fw
-                lo = c - 0.15f * fw; hi = c + 0.15f * fw
+                val c = if (rear) 0.5f * fw else p.laneCx * fw
+                lo = c - 0.18f * fw; hi = c + 0.18f * fw
             }
             if (cx in lo..hi && (lead == null || t.box.bottom > lead.box.bottom)) lead = t
         }
         val leadTtc = lead?.ttc ?: Float.POSITIVE_INFINITY
-        val fcw = p.fcw && lead != null && leadTtc in 0f..2.2f &&
-            lead.box.height() > 0.10f * fh && (speed.isNaN() || speed > 3f)
+        val fcw = if (rear) {
+            // tailgater / closing fast from behind
+            p.fcw && lead != null && lead.box.height() > 0.28f * fh && leadTtc in 0f..2.0f && (speed.isNaN() || speed > 3f)
+        } else {
+            p.fcw && lead != null && leadTtc in 0f..2.2f && lead.box.height() > 0.10f * fh && (speed.isNaN() || speed > 3f)
+        }
 
         // ---- lane departure ----
         var ldw = 0
@@ -158,7 +165,7 @@ class VisionEngine(ctx: Context, private val p: Prefs, private val logger: Plate
         }
         return FrameResult(
             fw, fh, views, laneL, laneR, lane?.inferredL ?: false, lane?.inferredR ?: false, off, ldw, fcw, leadTtc,
-            trap, det.lastMs, plateMs, SystemClock.elapsedRealtime() - now,
+            trap, det.lastMs, plateMs, SystemClock.elapsedRealtime() - now, rear,
         )
     }
 

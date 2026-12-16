@@ -7,6 +7,9 @@ Live object boxes, lane overlay and a license-plate logger for the Civic's Andro
 - **Forward collision warning**: a red **BRAKE** banner and a beep when the lead car's TTC drops under 2.2 s.
 - **Plate logger**: a YOLOv9-t plate detector plus a CCT plate OCR model. Each plate is voted over several frames before it's logged. Each entry gets a timestamp, GPS, speed, vehicle type and a JPEG snapshot. The same plate is logged at most once every 5 minutes. You can export to `Downloads/FA5Vision/*.csv`.
 
+- **Front + rear cameras**: the **VIEW** button switches between them. On first connect, the app finds every stream the F17 offers and asks which one is FRONT and which is REAR; you can skip the cabin one. The rear view gets objects, plates (mirrored reads are handled) and a "close behind" alert.
+- **Built-in RTSP player** that copes with dashcam quirks (missing SPS/PPS in the stream description, TCP or UDP, H.264 or H.265). ExoPlayer is still there as a backup in **SET**.
+- **Stream debug** (**SRC → Stream debug**) shows exactly what the camera answered.
 - **Finds the dashcam on its own**: it joins the F17's Wi-Fi just for this app, finds the video stream, and remembers both. When you leave the app, the head unit goes back to your hotspot.
 - **Easy to get to**: it can open itself when the head unit starts. Long-press the icon for **Plate log** and **Find dashcam** shortcuts.
 
@@ -85,6 +88,7 @@ The head unit has one Wi-Fi radio. Your hotspot, wireless CarPlay and the dashca
 ## Code map
 `app/src/main/java/com/fa5/vision/`
 - `MainActivity` – UI, sources, settings, GPS, plate panel
+- `RtspLite` / `RtspSource` – built-in RTSP client and hardware decoder, plus the Stream debug log
 - `Sources` – RTSP through Media3 (in-app, so it follows the dashcam link), file playback, Camera2, MJPEG
 - `CamWifi` – joins the dashcam Wi-Fi for this app only and hands it back to the hotspot
 - `BootReceiver` – opens the app when the head unit starts

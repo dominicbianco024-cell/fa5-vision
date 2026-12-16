@@ -52,7 +52,8 @@ class PlateReader(ctx: Context, threads: Int) : AutoCloseable {
         ocrIn = ocr.inputNames.iterator().next()
     }
 
-    fun read(frame: Bitmap, b: RectF): PlateRead? {
+    /** @param tryMirror also read the plate flipped left-right and keep the better read (mirrored rear views). */
+    fun read(frame: Bitmap, b: RectF, tryMirror: Boolean = false): PlateRead? {
         val fw = frame.width
         val fh = frame.height
         val bw = b.width()
@@ -116,10 +117,28 @@ class PlateReader(ctx: Context, threads: Int) : AutoCloseable {
         val qy2 = min(fh, (py2 + 0.12f * ph).toInt())
         if (qx2 - qx1 < 8 || qy2 - qy1 < 4) return null
 
-        // ---- stage 2: OCR on a 128×64 RGB crop ----
+        // ---- stage 2: OCR on a 128×64 RGB crop (and mirrored, if asked) ----
         src.set(qx1, qy1, qx2, qy2)
         dst.set(0f, 0f, OW.toFloat(), OH.toFloat())
+        val box = RectF(qx1.toFloat(), qy1.toFloat(), qx2.toFloat(), qy2.toFloat())
         pcCanvas.drawBitmap(frame, src, dst, paint)
+        val a = readCrop(box)
+        if (!tryMirror) return a
+        pcCanvas.save()
+        pcCanvas.scale(-1f, 1f, OW / 2f, 0f)
+        pcCanvas.drawBitmap(frame, src, dst, paint)
+        pcCanvas.restore()
+        val m = readCrop(box)
+        return when {
+            a == null -> m
+            m == null -> a
+            m.conf > a.conf -> m
+            else -> a
+        }
+    }
+
+    /** OCR whatever is currently drawn in the 128×64 crop. */
+    private fun readCrop(box: RectF): PlateRead? {
         pc.getPixels(pcPx, 0, OW, 0, 0, OW, OH)
         bb.clear()
         for (p in pcPx) {
@@ -128,7 +147,6 @@ class PlateReader(ctx: Context, threads: Int) : AutoCloseable {
             bb.put((p and 0xFF).toByte())
         }
         bb.rewind()
-
         val sb = StringBuilder()
         var sum = 0f
         var mn = 1f
@@ -156,7 +174,7 @@ class PlateReader(ctx: Context, threads: Int) : AutoCloseable {
             }
         }
         if (sb.isEmpty()) return null
-        return PlateRead(sb.toString(), sum / sb.length, mn, RectF(qx1.toFloat(), qy1.toFloat(), qx2.toFloat(), qy2.toFloat()))
+        return PlateRead(sb.toString(), sum / sb.length, mn, box)
     }
 
     override fun close() {

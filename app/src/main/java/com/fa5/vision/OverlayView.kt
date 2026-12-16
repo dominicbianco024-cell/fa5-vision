@@ -26,6 +26,8 @@ class OverlayView(ctx: Context) : View(ctx) {
     var toast: String? = null
     var toastUntil = 0L
     var drawBoxes = true
+    /** FRONT or REAR, shown first in the HUD. */
+    var view = "FRONT"
     /** Dashcam Wi-Fi we're linked to, shown in the HUD. */
     var net: String? = null
     var drawLaneOverlay = true
@@ -191,12 +193,12 @@ class OverlayView(ctx: Context) : View(ctx) {
         val now = SystemClock.uptimeMillis()
         val pulse = (0.6 + 0.4 * sin(now / 90.0)).toFloat()
         if (r.fcw) {
-            fill.color = Color.argb((200 * pulse).toInt(), 230, 20, 35)
+            fill.color = if (r.rear) Color.argb((190 * pulse).toInt(), 255, 140, 0) else Color.argb((200 * pulse).toInt(), 230, 20, 35)
             rf.set(content.left, content.top, content.right, content.top + 70 * d)
             c.drawRect(rf, fill)
             text.textSize = 44 * d
             text.color = Color.WHITE
-            val s = "BRAKE"
+            val s = if (r.rear) "CLOSE BEHIND" else "BRAKE"
             c.drawText(s, content.centerX() - text.measureText(s) / 2, rf.bottom - 16 * d, text)
         }
         if (r.ldw != 0) {
@@ -217,6 +219,7 @@ class OverlayView(ctx: Context) : View(ctx) {
     // ---------------- HUD ----------------
     private fun drawHud(c: Canvas, r: FrameResult?) {
         val sb = StringBuilder()
+        sb.append(view).append("   ")
         net?.let { sb.append("WIFI ").append(it).append("   ") }
         sb.append(status)
         if (live) {

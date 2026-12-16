@@ -33,6 +33,16 @@ class Prefs(ctx: Context) {
     var fileUri by str("fileUri", "")
     var novatekWake by bool("novatekWake", true)
     var forceTcp by bool("forceTcp", false)
+    /** "lite" = built-in forgiving RTSP player, "exo" = Media3 ExoPlayer (backup). */
+    var rtspEngine by str("rtspEngine", "lite")
+
+    // ---- cameras: streamUrl is the FRONT stream ----
+    var rearUrl by str("rearUrl", "")
+    var activeCam by str("activeCam", "front")      // front | rear
+    var camSetupDone by bool("camSetupDone", false)
+    /** Optional HTTP commands that switch a single-stream cam's live view (filled in once known). */
+    var frontCmd by str("frontCmd", "")
+    var rearCmd by str("rearCmd", "")
 
     // ---- dashcam Wi-Fi + startup ----
     var autoConnect by bool("autoConnect", true)
@@ -72,6 +82,11 @@ class Prefs(ctx: Context) {
     var ldw by bool("ldw", true)
     var sound by bool("sound", true)
     var ldwMinMph by int("ldwMinMph", 25)
+
+    val rear: Boolean get() = activeCam == "rear"
+
+    /** URL for the camera currently selected (rear falls back to the front stream on single-stream cams). */
+    fun currentUrl(): String = if (rear && rearUrl.isNotEmpty()) rearUrl else streamUrl
 
     /** Detector input (w, h). Height = 16:9 of width, rounded up to a multiple of 32. */
     fun detSize(): IntArray {
