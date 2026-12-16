@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="plates"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/sc_log"
+        android:shortcutLongLabel="@string/sc_log_long">
+        <intent
+            android:action="com.fa5.vision.LOG"
+            android:targetPackage="com.fa5.vision"
+            android:targetClass="com.fa5.vision.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="find"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/sc_find"
+        android:shortcutLongLabel="@string/sc_find_long">
+        <intent
+            android:action="com.fa5.vision.FIND"
+            android:targetPackage="com.fa5.vision"
+            android:targetClass="com.fa5.vision.MainActivity" />
+    </shortcut>
+</shortcuts>

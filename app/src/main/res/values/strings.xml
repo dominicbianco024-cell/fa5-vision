@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sc_log">Plate log</string>
+    <string name="sc_log_long">Open the plate log</string>
+    <string name="sc_find">Find dashcam</string>
+    <string name="sc_find_long">Re-find the dashcam Wi-Fi and stream</string>
+</resources>
