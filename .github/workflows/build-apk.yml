@@ -26,13 +26,22 @@ jobs:
           SDKM=$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)
           yes | "$SDKM" --licenses > /dev/null || true
 
-      # Reuse one signing key across builds (kept in the private Actions cache, never in the repo),
-      # so each new APK installs as an update over the previous one.
-      - name: Keep the same signing key between builds
+      # One signing key for every build, created on the first run and kept only in this repo's
+      # private Actions cache (never committed), so each new APK installs as an update.
+      - name: Restore signing key
         uses: actions/cache@v4
         with:
-          path: ~/.android/debug.keystore
-          key: fa5vision-signing-key-v1
+          path: ~/fa5-signing
+          key: fa5vision-signing-key-v2
+
+      - name: Create signing key on first build
+        run: |
+          mkdir -p ~/fa5-signing
+          if [ ! -f ~/fa5-signing/fa5.keystore ]; then
+            keytool -genkeypair -keystore ~/fa5-signing/fa5.keystore -storepass fa5vision -keypass fa5vision \
+              -alias fa5 -keyalg RSA -keysize 2048 -validity 36500 -dname "CN=FA5 Vision"
+          fi
+          echo "FA5_KEYSTORE=$HOME/fa5-signing/fa5.keystore" >> "$GITHUB_ENV"
 
       - name: Build
         run: |

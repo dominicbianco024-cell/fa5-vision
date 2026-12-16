@@ -16,11 +16,24 @@ android {
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 
+    // CI sets FA5_KEYSTORE (a key kept in the private Actions cache); local builds use the debug key.
+    val ksPath = System.getenv("FA5_KEYSTORE")
+    if (ksPath != null) {
+        signingConfigs {
+            create("fa5") {
+                storeFile = file(ksPath)
+                storePassword = "fa5vision"
+                keyAlias = "fa5"
+                keyPassword = "fa5vision"
+            }
+        }
+    }
+
     buildTypes {
         debug { isMinifyEnabled = false }
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(if (ksPath != null) "fa5" else "debug")
         }
     }
 
