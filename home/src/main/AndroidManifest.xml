@@ -27,9 +27,20 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.HOME" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Separate plain app icon: factory launchers hide anything that declares itself a home screen. -->
+        <activity-alias
+            android:name=".Open"
+            android:targetActivity=".HomeActivity"
+            android:exported="true"
+            android:label="FA5 Home"
+            android:icon="@mipmap/ic_launcher">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
         <service
             android:name=".HomeGuard"
             android:exported="true"
