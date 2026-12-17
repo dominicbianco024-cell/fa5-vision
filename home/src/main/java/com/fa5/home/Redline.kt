@@ -58,6 +58,9 @@ class RedlineCtl(private val ctx: Context) {
     @Volatile private var net: Network? = null
     private var netCb: ConnectivityManager.NetworkCallback? = null
     @Volatile private var netLatch = CountDownLatch(1)
+    @Volatile private var nextReqAt = 0L
+    /** True while Android's "connect to device" prompt may be on screen. */
+    val joining: Boolean get() = netCb != null && net == null
 
     fun start() {
         if (running) return
@@ -119,9 +122,12 @@ class RedlineCtl(private val ctx: Context) {
         phase = "JOINING OBD WI-FI"
         var n = net
         if (n == null) {
+            val wait = nextReqAt - System.currentTimeMillis()
+            if (wait > 0) { Thread.sleep(wait.coerceAtMost(20_000)) }
             requestNet()
             netLatch.await(30, TimeUnit.SECONDS)
-            n = net ?: throw IOException("${ssid()} not found")
+            n = net
+            if (n == null) { nextReqAt = System.currentTimeMillis() + 20_000; phase = "OBD WI-FI NOT FOUND"; throw IOException("${ssid()} not found") }
         }
         val s = n.socketFactory.createSocket()
         try { s.connect(addr, 3000) } catch (e: Exception) { try { s.close() } catch (_: Exception) { }; throw IOException("adapter not answering") }

@@ -116,6 +116,7 @@ class HomeActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         loadApps()
         refreshTiles()
         home.paused = gauges.visibility == View.VISIBLE
@@ -123,7 +124,15 @@ class HomeActivity : Activity() {
         if (gauges.visibility == View.VISIBLE) { ctl.start(); gauges.invalidate() }
     }
 
-    override fun onPause() { super.onPause(); home.paused = true; ctl.stop() }
+    private var resumed = false
+    override fun onPause() { super.onPause(); resumed = false; home.paused = true }
+
+    // Android's Wi-Fi prompt covers this screen while joining the OBD adapter; stopping then would cancel the join.
+    override fun onStop() {
+        super.onStop()
+        if (!ctl.joining) ctl.stop()
+        else root.postDelayed({ if (!resumed) ctl.stop() }, 45_000)
+    }
 
     override fun onNewIntent(intent: Intent?) { super.onNewIntent(intent); showDrawer(false) }   // Home button
 
