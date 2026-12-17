@@ -1,0 +1,3 @@
+<resources>
+    <string name="guard_desc">Makes the Home button open FA5 Home instead of the factory home screen. It only watches which app is on screen; it reads nothing else.</string>
+</resources>

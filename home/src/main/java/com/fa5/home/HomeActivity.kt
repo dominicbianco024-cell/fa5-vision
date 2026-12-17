@@ -58,7 +58,7 @@ class HomeActivity : Activity() {
 
     // What each tile grabs the first time, by words in the app's package or name.
     private val GUESS = arrayOf(
-        listOf("zlink", "carplay", "autolink", "tlink", "carlink", "easyconn", "phonelink"),
+        listOf("zlink", "zjinnova", "carplay", "autolink", "tlink", "carlink", "easyconn", "phonelink"),
         listOf("com.fa5.vision"),
         listOf("radio"),
         listOf("btmusic", "bluetooth", "music"),
@@ -204,8 +204,9 @@ class HomeActivity : Activity() {
         if (saved == "") return null                      // cleared on purpose
         if (saved != null) return apps.firstOrNull { "${it.pkg}/${it.cls}" == saved } ?: apps.firstOrNull { it.pkg == saved.substringBefore('/') }
         val words = GUESS[i]
-        return apps.firstOrNull { a -> words.any { a.pkg.lowercase().contains(it) } }
-            ?: apps.firstOrNull { a -> words.any { a.label.lowercase().contains(it) } }
+        for (w in words) apps.firstOrNull { it.pkg.lowercase().contains(w) }?.let { return it }
+        for (w in words) apps.firstOrNull { it.label.lowercase().contains(w) }?.let { return it }
+        return null
     }
 
     private fun drawTile(i: Int) {
@@ -247,18 +248,22 @@ class HomeActivity : Activity() {
     // ------------------------------------------------------------------ menu, logo, background
 
     private fun menu() {
-        val items = arrayOf("Set my logo (image)", "Set background (image)", "Remove logo", "Remove background",
+        val items = arrayOf("Make the Home button open FA5 Home", "Set my logo (image)", "Set background (image)", "Remove logo", "Remove background",
             "Open the old home screen", "Choose default home screen", "System settings")
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("FA5 Home")
             .setItems(items) { _, w ->
                 when (w) {
-                    0 -> pickImage(REQ_LOGO)
-                    1 -> pickImage(REQ_BG)
-                    2 -> { File(filesDir, "logo").delete(); loadImages() }
-                    3 -> { File(filesDir, "bg").delete(); loadImages() }
-                    4 -> oldHome()
-                    5 -> open(Intent(Settings.ACTION_HOME_SETTINGS)) || open(Intent(Settings.ACTION_SETTINGS))
-                    6 -> open(Intent(Settings.ACTION_SETTINGS))
+                    0 -> {
+                        toast("Find \"FA5 Home button\" in the list and switch it ON")
+                        open(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) || open(Intent(Settings.ACTION_SETTINGS))
+                    }
+                    1 -> pickImage(REQ_LOGO)
+                    2 -> pickImage(REQ_BG)
+                    3 -> { File(filesDir, "logo").delete(); loadImages() }
+                    4 -> { File(filesDir, "bg").delete(); loadImages() }
+                    5 -> oldHome()
+                    6 -> open(Intent(Settings.ACTION_HOME_SETTINGS)) || open(Intent(Settings.ACTION_SETTINGS))
+                    7 -> open(Intent(Settings.ACTION_SETTINGS))
                 }
             }.show()
     }
@@ -269,6 +274,7 @@ class HomeActivity : Activity() {
         val homes = try { packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0) } catch (e: Exception) { emptyList() }
         val other = homes.firstOrNull { it.activityInfo.packageName != packageName && !it.activityInfo.packageName.contains("fallback", true) }
         if (other == null) { toast("No other home screen found"); return }
+        sp.edit().putLong("pauseUntil", System.currentTimeMillis() + 120_000).apply()   // let it stay up for 2 min
         open(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
             .setComponent(ComponentName(other.activityInfo.packageName, other.activityInfo.name)))
     }
