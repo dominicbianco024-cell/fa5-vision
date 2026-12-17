@@ -116,11 +116,11 @@ class RedlineCtl(private val ctx: Context) {
     /** Runs on the OBD thread. Tries the current Wi-Fi first, then joins the adapter's own Wi-Fi. */
     private fun connect(): Socket {
         val addr = InetSocketAddress(host(), port())
-        phase = "SEARCHING"
+        if (net == null) phase = "SEARCHING"
         try { val s = Socket(); s.connect(addr, 1200); phase = ""; return s } catch (_: Exception) { }
         if (Build.VERSION.SDK_INT < 29) throw IOException("join ${ssid()} in Wi-Fi settings")
-        phase = "JOINING OBD WI-FI"
         var n = net
+        if (n == null) phase = "JOINING OBD WI-FI"
         if (n == null) {
             val wait = nextReqAt - System.currentTimeMillis()
             if (wait > 0) { Thread.sleep(wait.coerceAtMost(20_000)) }
@@ -129,10 +129,22 @@ class RedlineCtl(private val ctx: Context) {
             n = net
             if (n == null) { nextReqAt = System.currentTimeMillis() + 20_000; phase = "OBD WI-FI NOT FOUND"; throw IOException("${ssid()} not found") }
         }
-        val s = n.socketFactory.createSocket()
-        try { s.connect(addr, 3000) } catch (e: Exception) { try { s.close() } catch (_: Exception) { }; throw IOException("adapter not answering") }
-        phase = ""
-        return s
+        // Try the usual adapter address, then whatever the adapter's Wi-Fi says its own address is.
+        val hosts = LinkedHashSet<String>(); hosts.add(host())
+        try {
+            cm.getLinkProperties(n)?.let { lp ->
+                for (r in lp.routes) r.gateway?.hostAddress?.let { if (it != "0.0.0.0" && !it.contains(':')) hosts.add(it) }
+                if (Build.VERSION.SDK_INT >= 30) lp.dhcpServerAddress?.hostAddress?.let { hosts.add(it) }
+            }
+        } catch (_: Exception) { }
+        for (h in hosts) {
+            val s = n.socketFactory.createSocket()
+            try { s.connect(InetSocketAddress(h, port()), 4000); phase = ""; return s }
+            catch (e: Exception) { try { s.close() } catch (_: Exception) { } }
+        }
+        phase = "ON WI-FI · ADAPTER BUSY?"
+        Thread.sleep(1500)
+        throw IOException("adapter not answering at ${hosts.joinToString()}")
     }
 
     @Synchronized private fun requestNet() {
