@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "FA5Vision"
-include(":app")
+include(":app", ":home")
