@@ -37,9 +37,7 @@ class HomeActivity : Activity() {
     private var apps: List<App> = emptyList()
     private lateinit var root: FrameLayout
     private lateinit var bg: ImageView
-    private lateinit var logoImg: ImageView
-    private lateinit var logoText: LinearLayout
-    private lateinit var tiles: Array<LinearLayout>
+    private lateinit var home: HomeView
     private lateinit var drawer: LinearLayout
     private lateinit var grid: GridView
     private lateinit var cond: Typeface
@@ -80,65 +78,17 @@ class HomeActivity : Activity() {
         root = FrameLayout(this).apply { setBackgroundColor(BG) }
         bg = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
         root.addView(bg, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        val shade = View(this).apply { setBackgroundColor(0x99000000.toInt()); tag = "shade" }
-        root.addView(shade, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(20f), dp(16f), dp(20f), dp(16f)) }
-
-        // ---- left column: logo, clock, date, all apps
-        val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
-        val logoBox = FrameLayout(this)
-        logoImg = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; adjustViewBounds = true }
-        logoText = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
-            addView(label("FA5", black, 64f, TEXT))
-            addView(label("CIVIC Si", sans, 15f, RED).apply { letterSpacing = 0.4f })
-        }
-        logoBox.addView(logoImg, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        logoBox.addView(logoText, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        logoBox.setOnLongClickListener { menu(); true }
-        left.addView(logoBox, LinearLayout.LayoutParams(MATCH_PARENT, 0, 3f))
-        val clock = TextClock(this).apply {
-            format12Hour = "h:mm"; format24Hour = "H:mm"
-            typeface = cond; textSize = 84f; setTextColor(TEXT); gravity = Gravity.CENTER; includeFontPadding = false
-        }
-        left.addView(clock, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        val date = TextClock(this).apply {
-            format12Hour = "EEE  ·  MMM d"; format24Hour = "EEE  ·  MMM d"
-            typeface = sans; textSize = 17f; setTextColor(DIM); gravity = Gravity.CENTER; letterSpacing = 0.18f
-            isAllCaps = true
-        }
-        left.addView(date, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        left.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
-        val all = label("ALL APPS", sans, 17f, TEXT).apply {
-            letterSpacing = 0.2f; gravity = Gravity.CENTER; background = panel(dp(28f).toFloat())
-            setOnClickListener { showDrawer(true) }
-            setOnLongClickListener { menu(); true }
-        }
-        left.addView(all, LinearLayout.LayoutParams(MATCH_PARENT, dp(56f)))
-        row.addView(left, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply { rightMargin = dp(18f) })
-
-        // ---- right: 3 x 2 tiles
-        val right = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val made = ArrayList<LinearLayout>()
-        for (r in 0 until 2) {
-            val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            for (c in 0 until 3) {
-                val i = r * 3 + c
-                val t = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; background = panel(dp(22f).toFloat())
-                    isClickable = true
-                    setOnClickListener { tapTile(i) }
-                    setOnLongClickListener { pickFor(i); true }
-                }
-                made.add(t)
-                line.addView(t, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply { setMargins(dp(7f), dp(7f), dp(7f), dp(7f)) })
+        home = HomeView(this)
+        home.onTap = { id ->
+            when {
+                id.startsWith("tile:") -> tapTile(id.substring(5).toInt())
+                id == "apps" -> showDrawer(true)
+                id == "setup" || id == "logo" -> menu()
             }
-            right.addView(line, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         }
-        tiles = made.toTypedArray()
-        row.addView(right, LinearLayout.LayoutParams(0, MATCH_PARENT, 2.6f))
-        root.addView(row, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        home.onHold = { id -> if (id.startsWith("tile:")) pickFor(id.substring(5).toInt()) else menu() }
+        root.addView(home, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
         // ---- all apps drawer
         drawer = LinearLayout(this).apply {
@@ -166,8 +116,11 @@ class HomeActivity : Activity() {
     override fun onResume() {
         super.onResume()
         loadApps()
-        for (i in 0 until SLOTS) drawTile(i)
+        refreshTiles()
+        home.paused = false; home.invalidate()
     }
+
+    override fun onPause() { super.onPause(); home.paused = true }
 
     override fun onNewIntent(intent: Intent?) { super.onNewIntent(intent); showDrawer(false) }   // Home button
 
@@ -209,19 +162,31 @@ class HomeActivity : Activity() {
         return null
     }
 
-    private fun drawTile(i: Int) {
-        val t = tiles[i]
-        t.removeAllViews()
-        val a = slotApp(i)
-        if (a == null) {
-            t.addView(label("+", cond, 54f, DIM).apply { gravity = Gravity.CENTER })
-            t.addView(label("HOLD TO SET", sans, 12f, DIM).apply { letterSpacing = 0.2f; gravity = Gravity.CENTER })
-            return
+    private fun role(a: App): String {
+        val k = (a.pkg + " " + a.label).lowercase()
+        fun any(vararg w: String) = w.any { k.contains(it) }
+        return when {
+            a.pkg == "com.fa5.vision" -> "vision"
+            a.pkg.startsWith("com.redline") -> "gauges"
+            any("zlink", "zjinnova", "carplay", "autolink", "tlink", "carlink") -> "carplay"
+            any("radio") -> "radio"
+            any("music", "spotify", "player") -> "music"
+            any("maps", "navi", "waze", "here") -> "nav"
+            any("settings", "carsetting") -> "settings"
+            any("phone", "dialer") -> "phone"
+            else -> "app"
         }
-        t.addView(ImageView(this).apply { setImageDrawable(a.icon) }, LinearLayout.LayoutParams(dp(92f), dp(92f)))
-        t.addView(label(a.label.uppercase(), sans, 16f, TEXT).apply {
-            letterSpacing = 0.14f; gravity = Gravity.CENTER; maxLines = 1; setPadding(dp(8f), dp(14f), dp(8f), 0)
-        })
+    }
+
+    private fun refreshTiles() {
+        val list = ArrayList<Tile>(); val ic = HashMap<Int, Drawable>()
+        for (i in 0 until SLOTS) {
+            val a = slotApp(i)
+            if (a == null) { list.add(Tile("", "empty")); continue }
+            val r = role(a)
+            list.add(Tile(a.label, r)); if (r == "app") ic[i] = a.icon
+        }
+        home.tiles = list; home.tileIcons = ic; home.invalidate()
     }
 
     private fun tapTile(i: Int) { val a = slotApp(i); if (a == null) pickFor(i) else launch(a) }
@@ -231,7 +196,7 @@ class HomeActivity : Activity() {
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Tile ${i + 1}")
             .setItems(names) { _, w ->
                 sp.edit().putString("slot$i", if (w == 0) "" else "${apps[w - 1].pkg}/${apps[w - 1].cls}").apply()
-                drawTile(i)
+                refreshTiles()
             }.show()
     }
 
@@ -310,12 +275,11 @@ class HomeActivity : Activity() {
     }
 
     private fun loadImages() {
-        val logo = decode("logo", 1024)
-        logoImg.setImageDrawable(logo)
-        logoText.visibility = if (logo == null) View.VISIBLE else View.GONE
+        home.logo = decode("logo", 1024)?.bitmap
         val back = decode("bg", 2048)
         bg.setImageDrawable(back)
-        root.findViewWithTag<View>("shade").visibility = if (back == null) View.GONE else View.VISIBLE
+        home.face.hasBackdrop = back != null
+        home.invalidate()
     }
 
     // ------------------------------------------------------------------ look
