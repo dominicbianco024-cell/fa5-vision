@@ -7,7 +7,7 @@ import android.graphics.RectF
 import android.graphics.drawable.Drawable
 import android.view.MotionEvent
 import android.view.View
-import com.fa5.home.gfx.AndroidGfx
+import com.redline.hu.gfx.AndroidGfx
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale

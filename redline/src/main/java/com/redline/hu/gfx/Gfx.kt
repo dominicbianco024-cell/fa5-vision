@@ -1,9 +1,12 @@
-package com.fa5.home.gfx
+package com.redline.hu.gfx
 
 /** Fonts bundled in assets/fonts (Barlow, same family the REDLINE dial uses). */
 enum class Face(val file: String) {
+    COND_MED("BarlowCondensed-Medium.ttf"),
     COND_SEMI("BarlowCondensed-SemiBold.ttf"),
+    COND_BOLD("BarlowCondensed-Bold.ttf"),
     COND_BLACK_IT("BarlowCondensed-BlackItalic.ttf"),
+    SANS_MED("Barlow-Medium.ttf"),
     SANS_SEMI("Barlow-SemiBold.ttf"),
 }
 

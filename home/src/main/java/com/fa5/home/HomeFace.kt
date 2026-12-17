@@ -1,9 +1,9 @@
 package com.fa5.home
 
-import com.fa5.home.gfx.Align
-import com.fa5.home.gfx.C
-import com.fa5.home.gfx.Face
-import com.fa5.home.gfx.Gfx
+import com.redline.hu.gfx.Align
+import com.redline.hu.gfx.C
+import com.redline.hu.gfx.Face
+import com.redline.hu.gfx.Gfx
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
@@ -57,9 +57,11 @@ class HomeFace {
         // ---- bottom pills
         val pillH = 58f
         val pillY = H - pad - pillH
-        val gearW = 74f
-        pill(g, "apps", lx, pillY, LW - gearW - 12, pillH, "ALL APPS")
-        pill(g, "setup", lx + LW - gearW, pillY, gearW, pillH, "")
+        val gearW = 66f
+        val appsW = 142f
+        pill(g, "apps", lx, pillY, appsW, pillH, "APPS", false)
+        pill(g, "redline", lx + appsW + 12, pillY, LW - appsW - gearW - 24, pillH, "REDLINE", true)
+        pill(g, "setup", lx + LW - gearW, pillY, gearW, pillH, "", false)
         gear(g, lx + LW - gearW / 2, pillY + pillH / 2, 15f, if (pressed == "setup") C.RED else C.TEXT)
 
         // ---- clock dial (REDLINE tach face: the needle sweeps the seconds)
@@ -137,13 +139,16 @@ class HomeFace {
         }
     }
 
-    private fun pill(g: Gfx, id: String, x: Float, y: Float, w: Float, h: Float, label: String) {
+    private fun pill(g: Gfx, id: String, x: Float, y: Float, w: Float, h: Float, label: String, hot: Boolean) {
         val on = pressed == id
-        g.round(x, y, w, h, h / 2, if (on) 0xFF2A1114.toInt() else 0xF2131317.toInt())
-        g.roundStroke(x, y, w, h, h / 2, 1.5f, if (on) C.RED else 0xFF2A2A31.toInt())
+        g.round(x, y, w, h, h / 2, if (on) 0xFF2A1114.toInt() else if (hot) 0xFF1C0A0C.toInt() else 0xF2131317.toInt())
+        g.roundStroke(x, y, w, h, h / 2, 1.5f, if (on || hot) C.RED else 0xFF2A2A31.toInt())
         if (label.isNotEmpty()) {
-            for (r in 0 until 2) for (c in 0 until 2) g.round(x + 28 + c * 11f, y + h / 2 - 10 + r * 11f, 8f, 8f, 2f, C.RED)
-            g.text(label, x + w / 2 + 12, y + h / 2 + 7, Face.SANS_SEMI, 18f, C.TEXT, Align.CENTER, 0.2f)
+            val ix = x + (if (hot) 26 else 30); val iy = y + h / 2
+            if (hot) {
+                g.arc(ix, iy + 3, 11f, 150f, 240f, 2.6f, C.TEXT, true); g.line(ix, iy + 3, ix + 7, iy - 5, 2.6f, C.RED)
+            } else for (r in 0 until 2) for (c in 0 until 2) g.round(ix - 9 + c * 11f, iy - 10 + r * 11f, 8f, 8f, 2f, C.RED)
+            g.text(label, x + w / 2 + (if (hot) 20 else 14), y + h / 2 + 6, Face.SANS_SEMI, if (hot) 16f else 17f, C.TEXT, Align.CENTER, if (hot) 0.14f else 0.18f)
         }
         hits.add(Box(id, x, y, w, h))
     }

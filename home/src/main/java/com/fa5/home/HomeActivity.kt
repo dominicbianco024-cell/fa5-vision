@@ -6,7 +6,6 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ResolveInfo
 import android.graphics.BitmapFactory
-import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
@@ -20,16 +19,17 @@ import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.BaseAdapter
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.GridView
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.TextClock
 import android.widget.TextView
 import android.widget.Toast
+import com.redline.hu.core.Car
 import java.io.File
 
-/** FA5 Home: a replacement home screen for the head unit. Six big tiles, clock, your logo, all apps. */
+/** FA5 Home: replacement home screen for the head unit, with the REDLINE gauges built in. */
 class HomeActivity : Activity() {
     private class App(val label: String, val pkg: String, val cls: String, val icon: Drawable)
 
@@ -38,25 +38,23 @@ class HomeActivity : Activity() {
     private lateinit var root: FrameLayout
     private lateinit var bg: ImageView
     private lateinit var home: HomeView
+    private lateinit var ctl: RedlineCtl
+    private lateinit var gauges: RedlineView
     private lateinit var drawer: LinearLayout
     private lateinit var grid: GridView
-    private lateinit var cond: Typeface
-    private lateinit var black: Typeface
     private lateinit var sans: Typeface
 
     private val BG = 0xFF08080A.toInt()
-    private val PANEL = 0xFF101014.toInt()
     private val EDGE = 0xFF26262C.toInt()
     private val RED = 0xFFFF2D2D.toInt()
     private val TEXT = 0xFFF4F4F5.toInt()
-    private val DIM = 0xFF9A9AA1.toInt()
+    private val DLG = android.R.style.Theme_DeviceDefault_Dialog_Alert
     private val SLOTS = 6
     private val REQ_LOGO = 1
     private val REQ_BG = 2
 
-    // What each tile grabs the first time, by words in the app's package or name.
     private val GUESS = arrayOf(
-        listOf("zlink", "zjinnova", "carplay", "autolink", "tlink", "carlink", "easyconn", "phonelink"),
+        listOf("zlink", "zjinnova", "carplay", "autolink", "tlink", "carlink"),
         listOf("com.fa5.vision"),
         listOf("radio"),
         listOf("btmusic", "bluetooth", "music"),
@@ -65,13 +63,10 @@ class HomeActivity : Activity() {
     )
 
     private fun dp(v: Float) = (v * resources.displayMetrics.density).toInt()
-    private fun font(f: String, fallback: Typeface) = try { Typeface.createFromAsset(assets, "fonts/$f") } catch (e: Exception) { fallback }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        cond = font("BarlowCondensed-SemiBold.ttf", Typeface.DEFAULT_BOLD)
-        black = font("BarlowCondensed-BlackItalic.ttf", Typeface.DEFAULT_BOLD)
-        sans = font("Barlow-SemiBold.ttf", Typeface.DEFAULT_BOLD)
+        sans = try { Typeface.createFromAsset(assets, "fonts/Barlow-SemiBold.ttf") } catch (e: Exception) { Typeface.DEFAULT_BOLD }
         window.statusBarColor = BG
         window.navigationBarColor = BG
 
@@ -84,20 +79,26 @@ class HomeActivity : Activity() {
             when {
                 id.startsWith("tile:") -> tapTile(id.substring(5).toInt())
                 id == "apps" -> showDrawer(true)
+                id == "redline" -> showGauges(true)
                 id == "setup" || id == "logo" -> menu()
             }
         }
         home.onHold = { id -> if (id.startsWith("tile:")) pickFor(id.substring(5).toInt()) else menu() }
         root.addView(home, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
-        // ---- all apps drawer
+        ctl = RedlineCtl(this)
+        gauges = RedlineView(this, ctl).apply { visibility = View.GONE }
+        gauges.onTap = ::gaugeTap
+        gauges.onHold = { id -> if (id == "records") confirm("Reset all records for ${ctl.brain.car.name}?") { ctl.brain.resetRecords() } }
+        root.addView(gauges, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
         drawer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(0xF608080A.toInt()); visibility = View.GONE
             setPadding(dp(20f), dp(10f), dp(20f), dp(10f)); isClickable = true
         }
         val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        head.addView(label("ALL APPS", sans, 18f, RED).apply { letterSpacing = 0.2f }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        head.addView(label("CLOSE", sans, 16f, TEXT).apply {
+        head.addView(label("ALL APPS", 18f, RED).apply { letterSpacing = 0.2f }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        head.addView(label("CLOSE", 16f, TEXT).apply {
             letterSpacing = 0.2f; gravity = Gravity.CENTER; background = panel(dp(22f).toFloat())
             setPadding(dp(26f), 0, dp(26f), 0); setOnClickListener { showDrawer(false) }
         }, LinearLayout.LayoutParams(WRAP_CONTENT, dp(44f)))
@@ -117,15 +118,85 @@ class HomeActivity : Activity() {
         super.onResume()
         loadApps()
         refreshTiles()
-        home.paused = false; home.invalidate()
+        home.paused = gauges.visibility == View.VISIBLE
+        home.invalidate()
+        if (gauges.visibility == View.VISIBLE) { ctl.start(); gauges.invalidate() }
     }
 
-    override fun onPause() { super.onPause(); home.paused = true }
+    override fun onPause() { super.onPause(); home.paused = true; ctl.stop() }
 
     override fun onNewIntent(intent: Intent?) { super.onNewIntent(intent); showDrawer(false) }   // Home button
 
     @Deprecated("home screens swallow Back")
-    override fun onBackPressed() { showDrawer(false) }
+    override fun onBackPressed() {
+        if (drawer.visibility == View.VISIBLE) showDrawer(false) else if (gauges.visibility == View.VISIBLE) showGauges(false)
+    }
+
+    // ------------------------------------------------------------------ REDLINE page
+
+    private fun showGauges(on: Boolean) {
+        if (on) {
+            if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+                requestPermissions(arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION), 7)
+            ctl.start()
+            gauges.visibility = View.VISIBLE; gauges.invalidate()
+            home.paused = true
+        } else {
+            gauges.visibility = View.GONE
+            ctl.stop()
+            home.paused = false; home.invalidate()
+        }
+    }
+
+    private fun gaugeTap(id: String) {
+        val ui = ctl.ui
+        when {
+            id == "logo" -> showGauges(false)
+            id.startsWith("tab:") -> { ui.page = id.substring(4).toInt(); ui.focus = -1 }
+            id == "face:back" -> ui.focus = -1
+            id.startsWith("face:") -> { ui.page = 1; ui.focus = id.substring(5).toInt() }
+            id.startsWith("knob:") -> ui.focus = (ui.focus + id.substring(5).toInt() + Ui6) % Ui6
+            id == "carplay" -> slotApp(0)?.let { launch(it) } ?: toast("Set tile 01 to your CarPlay app first")
+            id == "codes:read" -> ctl.readCodes()
+            id == "codes:clear" -> confirm("Clear the engine codes? This also resets the smog monitors.") { ctl.clearCodes() }
+            id == "settings" || id == "status" -> gaugeMenu()
+        }
+    }
+    private val Ui6 = 6
+
+    private fun gaugeMenu() {
+        val s = ctl.sp
+        val car = ctl.brain.car
+        val items = arrayOf(
+            "Car: ${car.full}  (tap to switch)",
+            "Units: ${if (s.getBoolean("metric", false)) "metric" else "US"}  (tap to switch)",
+            "Demo mode: ${if (s.getBoolean("demo", false)) "ON" else "off"}",
+            "Orange dial bezel: ${if (s.getBoolean("bezel", true)) "on" else "off"}",
+            "OBD Wi-Fi name: ${ctl.ssid()}",
+            "Reset trip",
+            "Back to home",
+        )
+        AlertDialog.Builder(this, DLG).setTitle("REDLINE").setItems(items) { _, w ->
+            when (w) {
+                0 -> { val i = Car.ALL.indexOf(car); s.edit().putString("car", Car.ALL[(i + 1) % Car.ALL.size].id).apply(); ctl.restart() }
+                1 -> { s.edit().putBoolean("metric", !s.getBoolean("metric", false)).apply(); ctl.restart() }
+                2 -> { s.edit().putBoolean("demo", !s.getBoolean("demo", false)).apply(); ctl.restart() }
+                3 -> { s.edit().putBoolean("bezel", !s.getBoolean("bezel", true)).apply(); ctl.restart() }
+                4 -> {
+                    val e = EditText(this).apply { setText(ctl.ssid()); setSingleLine() }
+                    AlertDialog.Builder(this, DLG).setTitle("OBD adapter Wi-Fi name").setView(e)
+                        .setPositiveButton("Save") { _, _ -> s.edit().putString("obdSsid", e.text.toString().trim()).apply(); ctl.restart() }
+                        .setNegativeButton("Cancel", null).show()
+                }
+                5 -> ctl.brain.resetTrip()
+                6 -> showGauges(false)
+            }
+        }.show()
+    }
+
+    private fun confirm(msg: String, yes: () -> Unit) {
+        AlertDialog.Builder(this, DLG).setMessage(msg).setPositiveButton("Yes") { _, _ -> yes() }.setNegativeButton("Cancel", null).show()
+    }
 
     // ------------------------------------------------------------------ apps
 
@@ -143,7 +214,7 @@ class HomeActivity : Activity() {
                 val v = (old as? LinearLayout) ?: LinearLayout(this@HomeActivity).apply {
                     orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(dp(6f), dp(12f), dp(6f), dp(12f))
                     addView(ImageView(this@HomeActivity), LinearLayout.LayoutParams(dp(60f), dp(60f)))
-                    addView(label("", sans, 13f, TEXT).apply { gravity = Gravity.CENTER; maxLines = 1; setPadding(0, dp(8f), 0, 0) })
+                    addView(label("", 13f, TEXT).apply { gravity = Gravity.CENTER; maxLines = 1; setPadding(0, dp(8f), 0, 0) })
                 }
                 (v.getChildAt(0) as ImageView).setImageDrawable(apps[p].icon)
                 (v.getChildAt(1) as TextView).text = apps[p].label
@@ -154,7 +225,7 @@ class HomeActivity : Activity() {
 
     private fun slotApp(i: Int): App? {
         val saved = sp.getString("slot$i", null)
-        if (saved == "") return null                      // cleared on purpose
+        if (saved == "") return null
         if (saved != null) return apps.firstOrNull { "${it.pkg}/${it.cls}" == saved } ?: apps.firstOrNull { it.pkg == saved.substringBefore('/') }
         val words = GUESS[i]
         for (w in words) apps.firstOrNull { it.pkg.lowercase().contains(w) }?.let { return it }
@@ -167,7 +238,6 @@ class HomeActivity : Activity() {
         fun any(vararg w: String) = w.any { k.contains(it) }
         return when {
             a.pkg == "com.fa5.vision" -> "vision"
-            a.pkg.startsWith("com.redline") -> "gauges"
             any("zlink", "zjinnova", "carplay", "autolink", "tlink", "carlink") -> "carplay"
             any("radio") -> "radio"
             any("music", "spotify", "player") -> "music"
@@ -193,7 +263,7 @@ class HomeActivity : Activity() {
 
     private fun pickFor(i: Int) {
         val names = arrayOf("(empty)") + apps.map { it.label }
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Tile ${i + 1}")
+        AlertDialog.Builder(this, DLG).setTitle("Tile ${i + 1}")
             .setItems(names) { _, w ->
                 sp.edit().putString("slot$i", if (w == 0) "" else "${apps[w - 1].pkg}/${apps[w - 1].cls}").apply()
                 refreshTiles()
@@ -210,36 +280,48 @@ class HomeActivity : Activity() {
 
     private fun showDrawer(on: Boolean) { drawer.visibility = if (on) View.VISIBLE else View.GONE }
 
-    // ------------------------------------------------------------------ menu, logo, background
+    // ------------------------------------------------------------------ setup menu
+
+    private fun guardOn(): Boolean =
+        (Settings.Secure.getString(contentResolver, "enabled_accessibility_services") ?: "").contains(packageName)
 
     private fun menu() {
-        val items = arrayOf("Make the Home button open FA5 Home", "Set my logo (image)", "Set background (image)", "Remove logo", "Remove background",
-            "Open the old home screen", "Choose default home screen", "System settings")
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("FA5 Home")
-            .setItems(items) { _, w ->
-                when (w) {
-                    0 -> {
-                        toast("Find \"FA5 Home button\" in the list and switch it ON")
-                        open(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) || open(Intent(Settings.ACTION_SETTINGS))
-                    }
-                    1 -> pickImage(REQ_LOGO)
-                    2 -> pickImage(REQ_BG)
-                    3 -> { File(filesDir, "logo").delete(); loadImages() }
-                    4 -> { File(filesDir, "bg").delete(); loadImages() }
-                    5 -> oldHome()
-                    6 -> open(Intent(Settings.ACTION_HOME_SETTINGS)) || open(Intent(Settings.ACTION_SETTINGS))
-                    7 -> open(Intent(Settings.ACTION_SETTINGS))
+        val on = guardOn()
+        val taught = sp.getString("taught", "") ?: ""
+        val items = arrayOf(
+            if (on) "Home button takeover: ON" else "Home button takeover: OFF — tap to turn on",
+            if (taught.isEmpty()) "Teach the Home button (do this if Home still opens the old screen)" else "Re-teach the Home button (learned: $taught)",
+            "Set my logo (image)", "Set background (image)", "Remove logo", "Remove background",
+            "Open the old home screen", "System settings")
+        AlertDialog.Builder(this, DLG).setTitle("FA5 Home").setItems(items) { _, w ->
+            when (w) {
+                0 -> {
+                    toast("Switch \"FA5 Home button\" ON. Greyed out? Apps → FA5 Home → ⋮ → Allow restricted settings")
+                    open(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) || open(Intent(Settings.ACTION_SETTINGS))
                 }
-            }.show()
+                1 -> if (!on) toast("Turn the takeover ON first (first item)") else {
+                    sp.edit().putLong("learnUntil", System.currentTimeMillis() + 20_000).putLong("pauseUntil", 0L).apply()
+                    toast("Now press the Home button once")
+                }
+                2 -> pickImage(REQ_LOGO)
+                3 -> pickImage(REQ_BG)
+                4 -> { File(filesDir, "logo").delete(); loadImages() }
+                5 -> { File(filesDir, "bg").delete(); loadImages() }
+                6 -> oldHome()
+                7 -> open(Intent(Settings.ACTION_SETTINGS))
+            }
+        }.show()
     }
 
     private fun open(i: Intent): Boolean = try { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); true } catch (e: Exception) { false }
 
     private fun oldHome() {
-        val homes = try { packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0) } catch (e: Exception) { emptyList() }
-        val other = homes.firstOrNull { it.activityInfo.packageName != packageName && !it.activityInfo.packageName.contains("fallback", true) }
-        if (other == null) { toast("No other home screen found"); return }
         sp.edit().putLong("pauseUntil", System.currentTimeMillis() + 120_000).apply()   // let it stay up for 2 min
+        val taught = sp.getString("taught", "") ?: ""
+        if (taught.isNotEmpty()) packageManager.getLaunchIntentForPackage(taught)?.let { if (open(it)) return }
+        val homes = try { packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0) } catch (e: Exception) { emptyList() }
+        val other = homes.firstOrNull { it.activityInfo.packageName != packageName && it.activityInfo.packageName != "com.android.settings" }
+        if (other == null) { toast("Press the Home button — the old screen stays up for 2 minutes"); return }
         open(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
             .setComponent(ComponentName(other.activityInfo.packageName, other.activityInfo.name)))
     }
@@ -289,8 +371,8 @@ class HomeActivity : Activity() {
         addState(intArrayOf(android.R.attr.state_pressed), shape(0xFF2A0E10.toInt(), RED, r))
         addState(intArrayOf(), shape(0xE6101014.toInt(), EDGE, r))
     }
-    private fun label(s: String, tf: Typeface, size: Float, color: Int) = TextView(this).apply {
-        text = s; typeface = tf; textSize = size; setTextColor(color); includeFontPadding = false
+    private fun label(s: String, size: Float, color: Int) = TextView(this).apply {
+        text = s; typeface = sans; textSize = size; setTextColor(color); includeFontPadding = false
     }
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
 }

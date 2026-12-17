@@ -11,8 +11,8 @@ android {
         applicationId = "com.fa5.home"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "2.0"
+        versionCode = 5
+        versionName = "2.1"
     }
 
     val ksPath = System.getenv("FA5_KEYSTORE")
@@ -40,6 +40,14 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+
+    // The REDLINE gauge code (OBD client, dials, fonts) lives in ../redline and is compiled into this app.
+    sourceSets {
+        getByName("main") {
+            java.srcDir("../redline/src/main/java")
+            assets.srcDir("../redline/src/main/assets")
+        }
+    }
 
     lint {
         checkReleaseBuilds = false
