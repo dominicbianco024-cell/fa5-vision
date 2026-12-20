@@ -11,8 +11,8 @@ android {
         applicationId = "com.fa5.home"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "2.3"
+        versionCode = 8
+        versionName = "2.4"
     }
 
     val ksPath = System.getenv("FA5_KEYSTORE")

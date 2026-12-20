@@ -335,20 +335,45 @@ class HomeActivity : Activity() {
             .setComponent(ComponentName(other.activityInfo.packageName, other.activityInfo.name)))
     }
 
+    private var pendingReq = 0
+
     private fun pickImage(req: Int) {
-        try {
+        val perm = if (android.os.Build.VERSION.SDK_INT >= 33) android.Manifest.permission.READ_MEDIA_IMAGES
+                   else android.Manifest.permission.READ_EXTERNAL_STORAGE
+        if (checkSelfPermission(perm) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            pendingReq = req; requestPermissions(arrayOf(perm), 8); return
+        }
+        openPicker(req)
+    }
+
+    override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
+        super.onRequestPermissionsResult(code, perms, res)
+        if (code != 8) return
+        if (res.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) openPicker(pendingReq)
+        else toast("Allow photo access so FA5 Home can see your images")
+    }
+
+    private fun openPicker(req: Int) {
+        val name = if (req == REQ_LOGO) "logo" else "bg"
+        val shown = ImagePicker(this) { uri -> saveImage(uri, name) }.show(if (req == REQ_LOGO) "Pick your logo" else "Pick a background")
+        if (shown) return
+        try {   // nothing indexed: fall back to any system picker
             startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE), req)
-        } catch (e: Exception) { toast("No file picker on this unit — install a file manager, then try again") }
+        } catch (e: Exception) { toast("No images found. Put a JPG or PNG in Download or Pictures, or on a USB stick, then try again") }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         val uri = data?.data ?: return
         if (resultCode != RESULT_OK) return
-        val name = if (requestCode == REQ_LOGO) "logo" else "bg"
+        saveImage(uri, if (requestCode == REQ_LOGO) "logo" else "bg")
+    }
+
+    private fun saveImage(uri: android.net.Uri, name: String) {
         try {
             contentResolver.openInputStream(uri)?.use { ins -> File(filesDir, name).outputStream().use { ins.copyTo(it) } }
             loadImages()
+            toast(if (name == "logo") "Logo set" else "Background set")
         } catch (e: Exception) { toast("Couldn't read that image") }
     }
 
