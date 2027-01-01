@@ -211,30 +211,44 @@ class HomeActivity : Activity() {
     }
 
     private fun pickOutput() {
-        val a = ctl.audio; val outs = a.outputs(); val auto = a.chosen().isEmpty()
-        val items = arrayOf("No sound? Run the sound test", (if (auto) "✓ " else "") + "Automatic (USB if plugged in)") +
-            outs.map { (if (!auto && a.isChosen(it)) "✓ " else "") + a.label(it) } + arrayOf("Bluetooth settings…")
+        val a = ctl.audio; val t = a.to; fun m(i: Int) = if (t == i) "✓ " else ""
+        val items = arrayOf("${m(0)}JBL over USB", "${m(1)}Car speakers", "${m(2)}JBL + car speakers", "Car speaker loudness next to the JBL: ${(a.carLevel * 100).toInt()}%  (tap to change)",
+            "${m(3)}Something else: AUX, Bluetooth…", "No sound? Run the sound test")
         AlertDialog.Builder(this, DLG).setTitle("Play engine sound through").setItems(items) { _, w ->
-            when (w) { 0 -> soundTest(); 1 -> a.choose(null); items.size - 1 -> open(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)); else -> a.choose(outs[w - 2]) }
+            when (w) {
+                0, 1, 2 -> { a.sendTo(w); if (a.needsOk()) a.usb.find()?.let { d -> a.usb.ask(d) } }
+                3 -> { val s = floatArrayOf(.15f, .25f, .35f, .5f, .75f, 1f); a.setCar(s.firstOrNull { it > a.carLevel + .01f } ?: s[0]); pickOutput() }
+                4 -> pickOther()
+                else -> soundTest()
+            }
         }.show()
     }
+    private fun pickOther() {
+        val a = ctl.audio; val outs = a.outputs()
+        val items = outs.map { (if (a.to == 3 && a.isChosen(it)) "✓ " else "") + a.label(it) }.toTypedArray() + arrayOf("Bluetooth settings…")
+        AlertDialog.Builder(this, DLG).setTitle("Other outputs").setItems(items) { _, w -> if (w == items.size - 1) open(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) else a.choose(outs[w]) }.show()
+    }
 
-    /** Beeps through every route the unit offers, then lets you keep the one you heard. */
+    /** Beeps through every route there is, then keeps the ones you heard. */
     private fun soundTest() {
-        val a = ctl.audio; val was = a.running; val log = StringBuilder()
-        val d = AlertDialog.Builder(this, DLG).setTitle("Sound test: count the beeps").setMessage("Starting…").setCancelable(false).show()
+        val a = ctl.audio; val jbl = a.usb.find()
+        if (jbl != null && !a.usb.allowed(jbl)) { a.usb.ask(jbl) { ok -> runOnUiThread { if (ok) soundTest() else toast("The test needs you to allow the JBL") } }; return }
+        val was = a.running; val log = StringBuilder()
+        val head = "JBL: 1 or 2 beeps.  Car speakers: 3, 4 or 5 beeps.\nRemember which ones you hear."
+        val d = AlertDialog.Builder(this, DLG).setTitle("Sound test: count the beeps").setMessage(head).setCancelable(false).show()
         Thread {
-            try { a.test { line -> runOnUiThread { log.append(line).append('\n'); d.setMessage("Test 1 is 1 beep, test 2 is 2 beeps, up to 6.\nRemember which ones come out of your speaker.\n\n$log") } } } catch (_: Throwable) { }
+            try { a.test { line -> runOnUiThread { log.append(line).append("\n"); d.setMessage("$head\n\n$log") } } } catch (e: Throwable) { log.append("test stopped: ${e.message}\n") }
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 d.dismiss()
-                val names = Array(a.ways.size) { "${it + 1} beep${if (it > 0) "s" else ""}" } + arrayOf("None of them", "Play it again")
-                AlertDialog.Builder(this, DLG).setTitle("Lowest number of beeps you heard?").setItems(names) { _, w ->
-                    when (w) {
-                        in a.ways.indices -> { a.useWay(w); toast("Saved. Hold GAS"); if (was) Hub.soundOn(this, true) }
-                        a.ways.size -> AlertDialog.Builder(this, DLG).setTitle("Take a photo of this").setMessage("$log\nAndroid volume: ${a.volumeText()}\n${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}").setPositiveButton("OK", null).show()
-                        else -> soundTest()
-                    }
+                fun report() = AlertDialog.Builder(this, DLG).setTitle("Take a photo of this").setMessage("$log\nAndroid volume: ${a.volumeText()}\n${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}").setPositiveButton("OK") { _, _ -> if (was) Hub.soundOn(this, true) }.show()
+                AlertDialog.Builder(this, DLG).setTitle("What came out of the JBL?").setCancelable(false).setItems(arrayOf("1 beep", "2 beeps", "Both", "Nothing", "Play it again")) { _, j ->
+                    if (j == 4) { soundTest(); return@setItems }
+                    if (j < 3) a.useDirect(j != 1)
+                    AlertDialog.Builder(this, DLG).setTitle("Lowest number from the car speakers?").setCancelable(false).setItems(arrayOf("3 beeps", "4 beeps", "5 beeps", "Nothing")) { _, c ->
+                        if (c < 3) a.useCarWay(c + 1)
+                        if (j == 3) report() else { toast("Saved. Hold GAS"); if (was) Hub.soundOn(this, true) }
+                    }.show()
                 }.show()
             }
         }.start()
