@@ -1,0 +1,20 @@
+name: Keep signing key
+
+# GitHub deletes caches nobody has used for 7 days, and the app signing key lives in one.
+# Losing it means every later APK has to be installed as a brand-new app, so touch it twice a week.
+on:
+  schedule:
+    - cron: "17 9 * * 2,5"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  touch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/fa5-signing
+          key: fa5vision-signing-key-v2

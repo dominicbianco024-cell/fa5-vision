@@ -27,6 +27,8 @@ class ObdEngine(
     @Volatile var protocol = ""; private set
     @Volatile var multi = false; private set
     var log: ((String) -> Unit)? = null
+    /** Engine sounds need revs as often as the adapter can manage: small replies, rpm in every one. */
+    @Volatile var fastRpm = false
 
     private var thread: Thread? = null
     @Volatile private var running = false
@@ -160,17 +162,22 @@ class ObdEngine(
                     "CLEAR" -> { l.cmd("04", 5000); Thread.sleep(300); readDtcs(l); lastMon = 0L }
                 }
             }
-            if (now0 - lastRv > 3000) {
+            if (now0 - lastRv > (if (fastRpm) 20_000 else 3000)) {
                 ElmParse.volts(l.cmd("ATRV"))?.let { live.put(Sig.BATT_V, it, now0) }
                 lastRv = now0
             }
-            if (now0 - lastMon > 10000) { monitors(l); lastMon = now0 }
+            if (now0 - lastMon > (if (fastRpm) 60_000 else 10_000)) { monitors(l); lastMon = now0 }
 
             val fast = FAST.filter { usable(it) }
             val med = MEDIUM.filter { usable(it) }
             val slow = SLOW.filter { usable(it) }
             val reqs = ArrayList<List<Int>>()
-            if (multi) {
+            if (multi && fastRpm) {
+                // rpm + one short PID fits a single CAN frame, which comes back about twice as fast
+                for (p in intArrayOf(0x11, 0x0B, 0x11, 0x0D)) reqs.add(if (usable(p)) listOf(0x0C, p) else listOf(0x0C))
+                val extra = (med + slow).filter { it != 0x0C && (ElmParse.PID_LEN[it] ?: 9) <= 2 }
+                if (cycle % 3 == 2 && extra.isNotEmpty()) reqs.add(listOf(0x0C, extra[mi++ % extra.size]))
+            } else if (multi) {
                 val r = ArrayList(fast)
                 if (med.isNotEmpty()) r.add(med[mi++ % med.size])
                 reqs.add(r.take(6))
@@ -191,7 +198,7 @@ class ObdEngine(
                 if (!running) return
                 val cmd = StringBuilder("01")
                 for (p in pids) cmd.append(String.format("%02X", p))
-                if (pids.size == 1 && countSuffix) cmd.append('1')
+                if (countSuffix && (pids.size == 1 || (fastRpm && pids.size == 2))) cmd.append('1')   // one frame is the whole answer
                 val r = l.cmd(cmd.toString(), if (pids.size > 1) 1200 else 800)
                 val now = System.currentTimeMillis() - l.lastLatencyMs / 2
                 if (ElmParse.isNoEcu(r)) {

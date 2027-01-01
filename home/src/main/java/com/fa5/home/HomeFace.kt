@@ -21,6 +21,9 @@ class HomeFace {
     var pressed = ""
     var customLogo = false
     var hasBackdrop = false
+    /** 0 = off; while engine sound plays this follows its level so the SOUND button moves. */
+    var soundLevel = 0f
+    var soundOn = false
 
     private fun px(r: Float, d: Float) = r * cos(Math.toRadians(d.toDouble())).toFloat()
     private fun py(r: Float, d: Float) = r * sin(Math.toRadians(d.toDouble())).toFloat()
@@ -55,14 +58,17 @@ class HomeFace {
         }
 
         // ---- bottom pills
-        val pillH = 58f
-        val pillY = H - pad - pillH
+        val pillH = 54f
+        val rowGap = 10f
+        val lowY = H - pad - pillH
+        val pillY = lowY - rowGap - pillH
+        val half = (LW - 12f) / 2
+        pill(g, "redline", lx, pillY, half, pillH, "REDLINE", true)
+        pill(g, "sound", lx + half + 12, pillY, half, pillH, "SOUND", true)
         val gearW = 66f
-        val appsW = 142f
-        pill(g, "apps", lx, pillY, appsW, pillH, "APPS", false)
-        pill(g, "redline", lx + appsW + 12, pillY, LW - appsW - gearW - 24, pillH, "REDLINE", true)
-        pill(g, "setup", lx + LW - gearW, pillY, gearW, pillH, "", false)
-        gear(g, lx + LW - gearW / 2, pillY + pillH / 2, 15f, if (pressed == "setup") C.RED else C.TEXT)
+        pill(g, "apps", lx, lowY, LW - gearW - 12, pillH, "APPS", false)
+        pill(g, "setup", lx + LW - gearW, lowY, gearW, pillH, "", false)
+        gear(g, lx + LW - gearW / 2, lowY + pillH / 2, 15f, if (pressed == "setup") C.RED else C.TEXT)
 
         // ---- clock dial (REDLINE tach face: the needle sweeps the seconds)
         val top = pad + logoH + 8
@@ -140,15 +146,23 @@ class HomeFace {
     }
 
     private fun pill(g: Gfx, id: String, x: Float, y: Float, w: Float, h: Float, label: String, hot: Boolean) {
-        val on = pressed == id
-        g.round(x, y, w, h, h / 2, if (on) 0xFF2A1114.toInt() else if (hot) 0xFF1C0A0C.toInt() else 0xF2131317.toInt())
+        val on = pressed == id; val live = id == "sound" && soundOn
+        g.round(x, y, w, h, h / 2, if (live) C.RED_DEEP else if (on) 0xFF2A1114.toInt() else if (hot) 0xFF1C0A0C.toInt() else 0xF2131317.toInt())
         g.roundStroke(x, y, w, h, h / 2, 1.5f, if (on || hot) C.RED else 0xFF2A2A31.toInt())
         if (label.isNotEmpty()) {
-            val ix = x + (if (hot) 26 else 30); val iy = y + h / 2
-            if (hot) {
-                g.arc(ix, iy + 3, 11f, 150f, 240f, 2.6f, C.TEXT, true); g.line(ix, iy + 3, ix + 7, iy - 5, 2.6f, C.RED)
-            } else for (r in 0 until 2) for (c in 0 until 2) g.round(ix - 9 + c * 11f, iy - 10 + r * 11f, 8f, 8f, 2f, C.RED)
-            g.text(label, x + w / 2 + (if (hot) 20 else 14), y + h / 2 + 6, Face.SANS_SEMI, if (hot) 16f else 17f, C.TEXT, Align.CENTER, if (hot) 0.14f else 0.18f)
+            val size = if (hot) 16f else 17f; val tr = if (hot) 0.14f else 0.18f
+            val tw = g.textWidth(label, Face.SANS_SEMI, size, tr); val iw = 24f
+            val ix = x + (w - tw - iw - 10) / 2 + iw / 2; val iy = y + h / 2
+            when (id) {
+                "redline" -> { g.arc(ix, iy + 3, 11f, 150f, 240f, 2.6f, C.TEXT, true); g.line(ix, iy + 3, ix + 7, iy - 5, 2.6f, C.RED) }
+                "sound" -> for (i in 0 until 4) {                       // level bars
+                    val rest = floatArrayOf(9f, 18f, 13f, 7f)[i]
+                    val bh = if (live) 6f + 18f * (soundLevel * (0.55f + 0.45f * sin(soundLevel * 40 + i * 1.9f))).coerceIn(0f, 1f) else rest
+                    g.round(ix - 11 + i * 6f, iy - bh / 2, 3.6f, bh, 1.8f, if (live || i % 2 == 1) C.TEXT else C.RED)
+                }
+                else -> for (r in 0 until 2) for (c in 0 until 2) g.round(ix - 9 + c * 11f, iy - 10 + r * 11f, 8f, 8f, 2f, C.RED)
+            }
+            g.text(label, ix + iw / 2 + 10, iy + 6, Face.SANS_SEMI, size, C.TEXT, Align.LEFT, tr)
         }
         hits.add(Box(id, x, y, w, h))
     }

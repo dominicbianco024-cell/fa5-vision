@@ -20,6 +20,8 @@ class HomeView(ctx: Context) : View(ctx) {
     var onTap: (String) -> Unit = {}
     var onHold: (String) -> Unit = {}
     var paused = false
+    /** Engine sound level, or negative when it's off. */
+    var soundMeter: () -> Float = { -1f }
 
     private val g = AndroidGfx(ctx.assets)
     private var k = 1f
@@ -39,6 +41,7 @@ class HomeView(ctx: Context) : View(ctx) {
         val ampm = if (is24) "" else if (cal.get(Calendar.AM_PM) == Calendar.AM) "AM" else "PM"
         val sec = cal.get(Calendar.SECOND) + cal.get(Calendar.MILLISECOND) / 1000f
         face.customLogo = logo != null
+        val lv = soundMeter(); face.soundOn = lv >= 0; face.soundLevel = lv.coerceAtLeast(0f)
         g.c = c; g.baseScale = k
         c.save(); c.scale(k, k)
         face.draw(g, 1280f, H, tiles, time, ampm, dateFmt.format(cal.time).uppercase(Locale.US), sec)

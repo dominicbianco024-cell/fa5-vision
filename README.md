@@ -15,6 +15,13 @@ Live object boxes, lane overlay and a license-plate logger for the Civic's Andro
 
 Everything runs on the head unit with no internet: ONNX Runtime on the CPU, with optional NNAPI.
 
+## FA5 Home: engine sound
+
+**SOUND** on the FA5 Home screen plays another car's engine from your own revs. Twelve engines, each simulated cylinder by cylinder in real time (`home/src/main/cpp`), driven by rpm, throttle and manifold pressure from the OBD adapter. `SoundBrain.kt` predicts rpm between adapter replies so blips and rev matches land on time. It keeps playing in the background while CarPlay or any other app is open.
+
+- Off-car tools: `tools/engine_sound` renders the simulator to audio and tests rev tracking against a pretend adapter; `tools/preview` draws the screens on a PC.
+- Gas-flow and combustion equations and the exhaust impulse responses come from [engine-sim](https://github.com/ange-yaghi/engine-sim) by Ange Yaghi (MIT, licence in `home/src/main/assets/engine_sound`).
+
 ## Build the APK (pick one)
 
 **A. GitHub (no PC setup needed)**

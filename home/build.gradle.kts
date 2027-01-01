@@ -11,8 +11,9 @@ android {
         applicationId = "com.fa5.home"
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
-        versionName = "2.4"
+        versionCode = 9
+        versionName = "3.0"
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 
     val ksPath = System.getenv("FA5_KEYSTORE")
@@ -34,6 +35,9 @@ android {
             signingConfig = signingConfigs.getByName(if (ksPath != null) "fa5" else "debug")
         }
     }
+
+    // Engine sound simulator (real-time audio, so it is native)
+    externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt") } }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

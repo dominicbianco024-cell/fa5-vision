@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.18)
+project(fa5engine CXX)
+add_library(fa5engine SHARED engine_synth.cpp engine_specs.cpp jni.cpp)
+target_compile_features(fa5engine PRIVATE cxx_std_17)
+target_compile_options(fa5engine PRIVATE -O3 -fno-math-errno -fno-trapping-math -fvisibility=hidden)
+target_link_options(fa5engine PRIVATE -Wl,-z,max-page-size=16384)

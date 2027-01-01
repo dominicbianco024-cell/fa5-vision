@@ -40,6 +40,7 @@ class HomeActivity : Activity() {
     private lateinit var home: HomeView
     private lateinit var ctl: RedlineCtl
     private lateinit var gauges: RedlineView
+    private lateinit var sound: SoundView
     private lateinit var drawer: LinearLayout
     private lateinit var grid: GridView
     private lateinit var sans: Typeface
@@ -80,17 +81,23 @@ class HomeActivity : Activity() {
                 id.startsWith("tile:") -> tapTile(id.substring(5).toInt())
                 id == "apps" -> showDrawer(true)
                 id == "redline" -> showGauges(true)
+                id == "sound" -> showSound(true)
                 id == "setup" || id == "logo" -> menu()
             }
         }
         home.onHold = { id -> if (id.startsWith("tile:")) pickFor(id.substring(5).toInt()) else menu() }
         root.addView(home, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
-        ctl = RedlineCtl(this)
+        ctl = Hub.ctl(this)
         gauges = RedlineView(this, ctl).apply { visibility = View.GONE }
         gauges.onTap = ::gaugeTap
         gauges.onHold = { id -> if (id == "records") confirm("Reset all records for ${ctl.brain.car.name}?") { ctl.brain.resetRecords() } }
         root.addView(gauges, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        sound = SoundView(this, ctl).apply { visibility = View.GONE }
+        sound.onTap = ::soundTap
+        root.addView(sound, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        home.soundMeter = { if (ctl.audio.running) ctl.audio.level else -1f }
 
         drawer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(0xF608080A.toInt()); visibility = View.GONE
@@ -112,6 +119,7 @@ class HomeActivity : Activity() {
 
         setContentView(root)
         loadImages()
+        if (intent?.getStringExtra("page") == "sound") showSound(true)
     }
 
     override fun onResume() {
@@ -119,9 +127,10 @@ class HomeActivity : Activity() {
         resumed = true
         loadApps()
         refreshTiles()
-        home.paused = gauges.visibility == View.VISIBLE
+        home.paused = gauges.visibility == View.VISIBLE || sound.visibility == View.VISIBLE
         home.invalidate()
-        if (gauges.visibility == View.VISIBLE) { ctl.start(); gauges.invalidate() }
+        if (gauges.visibility == View.VISIBLE) { ctl.hold("gauges"); gauges.invalidate() }
+        if (sound.visibility == View.VISIBLE) { ctl.hold("page"); sound.invalidate() }
     }
 
     private var resumed = false
@@ -130,15 +139,19 @@ class HomeActivity : Activity() {
     // Android's Wi-Fi prompt covers this screen while joining the OBD adapter; stopping then would cancel the join.
     override fun onStop() {
         super.onStop()
-        if (!ctl.joining) ctl.stop()
-        else root.postDelayed({ if (!resumed) ctl.stop() }, 45_000)
+        if (!ctl.joining) letGo()
+        else root.postDelayed({ if (!resumed) letGo() }, 45_000)
     }
+    private fun letGo() { ctl.release("gauges"); ctl.release("page") }      // sound keeps its own hold
 
-    override fun onNewIntent(intent: Intent?) { super.onNewIntent(intent); showDrawer(false) }   // Home button
+    override fun onNewIntent(intent: Intent?) {       // Home button, or the sound notification
+        super.onNewIntent(intent); showDrawer(false)
+        if (intent?.getStringExtra("page") == "sound") { showGauges(false); showSound(true) }
+    }
 
     @Deprecated("home screens swallow Back")
     override fun onBackPressed() {
-        if (drawer.visibility == View.VISIBLE) showDrawer(false) else if (gauges.visibility == View.VISIBLE) showGauges(false)
+        if (drawer.visibility == View.VISIBLE) showDrawer(false) else if (sound.visibility == View.VISIBLE) showSound(false) else if (gauges.visibility == View.VISIBLE) showGauges(false)
     }
 
     // ------------------------------------------------------------------ REDLINE page
@@ -147,15 +160,77 @@ class HomeActivity : Activity() {
         if (on) {
             if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED)
                 requestPermissions(arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION), 7)
-            ctl.start()
+            ctl.hold("gauges")
             gauges.visibility = View.VISIBLE; gauges.invalidate()
             home.paused = true
         } else {
             gauges.visibility = View.GONE
-            ctl.stop()
+            ctl.release("gauges")
             home.paused = false; home.invalidate()
         }
     }
+
+    // ------------------------------------------------------------------ engine sound page
+
+    private fun showSound(on: Boolean) {
+        if (on) {
+            if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+                requestPermissions(arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION), 7)
+            ctl.hold("page")
+            sound.visibility = View.VISIBLE; sound.invalidate()
+            home.paused = true
+        } else {
+            sound.visibility = View.GONE
+            ctl.snd.pedal = 0f
+            ctl.release("page")
+            home.paused = false; home.invalidate()
+        }
+    }
+
+    private fun soundTap(id: String) {
+        when {
+            id == "back" -> showSound(false)
+            id == "power" -> Hub.soundOn(this, !ctl.audio.running)
+            id == "gas:start" -> Hub.soundOn(this, true)
+            id.startsWith("eng:") -> ctl.pickEngine(id.substring(4).toInt())
+            id == "out" -> pickOutput()
+            id == "menu" -> soundMenu()
+            id == "link" -> toast(if (ctl.ui.linkText == "LIVE") "Connected to your car" else "Key on, physical dial unplugged, then tap Connect if Android asks about ${ctl.ssid()}")
+        }
+    }
+
+    private fun pickOutput() {
+        val a = ctl.audio; val outs = a.outputs(); val auto = a.chosen().isEmpty()
+        val items = arrayOf((if (auto) "✓ " else "") + "Automatic (USB adapter if plugged in)") +
+            outs.map { (if (!auto && a.isChosen(it)) "✓ " else "") + a.label(it) } + arrayOf("Bluetooth settings…")
+        AlertDialog.Builder(this, DLG).setTitle("Play engine sound through").setItems(items) { _, w ->
+            when (w) { 0 -> a.choose(null); items.size - 1 -> open(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)); else -> a.choose(outs[w - 1]) }
+        }.show()
+    }
+
+    private fun soundMenu() {
+        val s = ctl.sp; val focus = s.getBoolean("snd.focus", false); val demo = s.getBoolean("demo", false)
+        val items = arrayOf(
+            if (ctl.snd.realRpm) "Revs: same rpm as my car  (tap to scale)" else "Revs: scaled, my redline = their redline  (tap for same rpm)",
+            "Demo drive (no car needed): ${if (demo) "ON" else "off"}",
+            "No sound? Take over the unit's audio: ${if (focus) "ON" else "off"}",
+            "My car: ${ctl.brain.car.full}",
+            "OBD Wi-Fi name: ${ctl.ssid()}",
+            "About the sound",
+        )
+        AlertDialog.Builder(this, DLG).setTitle("Engine sound").setItems(items) { _, w ->
+            when (w) {
+                0 -> ctl.setRealRpm(!ctl.snd.realRpm)
+                1 -> { s.edit().putBoolean("demo", !demo).apply(); ctl.restart() }
+                2 -> { s.edit().putBoolean("snd.focus", !focus).apply(); if (ctl.audio.running) { ctl.audio.stop(); ctl.audio.start() } }
+                3, 4 -> gaugeMenu()
+                5 -> AlertDialog.Builder(this, DLG).setTitle("About the sound").setMessage(
+                    "Every cylinder is simulated from your live revs, throttle and manifold pressure. Processor use: ${(ctl.audio.cpu * 100).toInt()}% of one core.\n\n" +
+                    "Gas physics and exhaust recordings from engine-sim by Ange Yaghi (MIT licence):\n\n" + licence()).setPositiveButton("OK", null).show()
+            }
+        }.show()
+    }
+    private fun licence() = try { assets.open("engine_sound/LICENSE-engine-sim.txt").use { it.readBytes().toString(Charsets.UTF_8) } } catch (_: Exception) { "" }
 
     private fun gaugeTap(id: String) {
         val ui = ctl.ui

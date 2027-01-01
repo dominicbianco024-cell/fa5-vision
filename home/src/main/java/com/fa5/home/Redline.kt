@@ -19,6 +19,7 @@ import com.redline.hu.core.Store
 import com.redline.hu.gfx.AndroidGfx
 import com.redline.hu.obd.LinkState
 import com.redline.hu.obd.ObdEngine
+import com.redline.hu.snd.SoundBrain
 import com.redline.hu.ui.Anim
 import com.redline.hu.ui.Hud
 import com.redline.hu.ui.Snap
@@ -44,6 +45,8 @@ class RedlineCtl(private val ctx: Context) {
     val sp: SharedPreferences = ctx.getSharedPreferences("redline", Context.MODE_PRIVATE)
     val live = Live()
     val brain = Brain(live, PrefStore(sp))
+    val snd = SoundBrain(live, PrefStore(sp)).apply { engine = sp.getInt("snd.engine", 6).coerceIn(0, com.redline.hu.snd.ENGINES.size - 1); realRpm = sp.getBoolean("snd.real", false) }
+    val audio = EngineAudio(ctx, sp, snd)
     val ui = Ui()
     val snap = Snap(live, brain, ui)
     private val anim = Anim()
@@ -62,19 +65,34 @@ class RedlineCtl(private val ctx: Context) {
     /** True while Android's "connect to device" prompt may be on screen. */
     val joining: Boolean get() = netCb != null && net == null
 
-    fun start() {
+    // The car link stays up while anything needs it: the gauges page, the sound page, or sound playing in the background.
+    private val users = HashSet<String>()
+    @Synchronized fun hold(who: String) { users.add(who); start(); engine?.fastRpm = wantFast() }
+    @Synchronized fun release(who: String) { users.remove(who); if (users.isEmpty()) stop() else engine?.fastRpm = wantFast() }
+    private fun wantFast() = "sound" in users || "page" in users
+
+    @Synchronized fun sound(on: Boolean) {
+        if (on) { if (!audio.running) { snd.reset(); hold("sound"); snd.crank(System.currentTimeMillis() + 120); audio.start() } }
+        else { audio.stop(); snd.pedal = 0f; release("sound") }
+    }
+    /** With the sound off nothing else advances the rev tracker, so the page does. */
+    fun soundFrame(now: Long) { if (!audio.running) snd.tick(now) }
+    fun pickEngine(i: Int) { snd.engine = i; sp.edit().putInt("snd.engine", i).apply() }
+    fun setRealRpm(on: Boolean) { snd.realRpm = on; sp.edit().putBoolean("snd.real", on).apply() }
+
+    private fun start() {
         if (running) return
         running = true
         ui.t0 = System.currentTimeMillis()
-        brain.setCar(Car.byId(sp.getString("car", null)))
+        brain.setCar(Car.byId(sp.getString("car", null))); snd.car = brain.car
         ui.metric = sp.getBoolean("metric", false)
         ui.bezel = sp.getBoolean("bezel", true)
         ui.demo = sp.getBoolean("demo", false)
         if (ui.demo) demo.start()
-        else engine = ObdEngine(live, ::connect, onSample = { brain.onSample(it) }).also { it.start() }
+        else engine = ObdEngine(live, ::connect, onSample = { brain.onSample(it) }).also { it.fastRpm = wantFast(); it.start() }
     }
 
-    fun stop() {
+    private fun stop() {
         if (!running) return
         running = false
         demo.stop()
@@ -83,7 +101,7 @@ class RedlineCtl(private val ctx: Context) {
         live.clear()
     }
 
-    fun restart() { stop(); start() }
+    @Synchronized fun restart() { val was = running; stop(); if (was) start() }
 
     fun readCodes() { engine?.readCodes(); if (engine == null) ui.toast("Demo mode — no car connected", System.currentTimeMillis()) }
     fun clearCodes() { engine?.clearCodes() }
