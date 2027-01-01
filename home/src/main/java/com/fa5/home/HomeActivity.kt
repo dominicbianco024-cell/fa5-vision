@@ -27,6 +27,9 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import com.redline.hu.core.Car
+import com.redline.hu.snd.Fx
+import com.redline.hu.snd.ENGINES
+import com.redline.hu.snd.SoundTab
 import java.io.File
 
 /** FA5 Home: replacement home screen for the head unit, with the REDLINE gauges built in. */
@@ -192,7 +195,14 @@ class HomeActivity : Activity() {
             id == "back" -> showSound(false)
             id == "power" -> Hub.soundOn(this, !ctl.audio.running)
             id == "gas:start" -> Hub.soundOn(this, true)
-            id.startsWith("eng:") -> ctl.pickEngine(id.substring(4).toInt())
+            // tap a car to pick it, tap it again to tune it
+            id.startsWith("eng:") -> { val i = id.substring(4).toInt(); if (i == ctl.snd.engine) sound.st.tuning = true else ctl.pickEngine(i) }
+            id == "mode:0" || id == "mode:1" -> sound.st.tuning = id == "mode:1"
+            id.startsWith("tab:") -> sound.st.tab = SoundTab.valueOf(id.substring(4))
+            id.startsWith("tg:") -> Fx.values().firstOrNull { it.key == id.substring(3) }?.let { val a = ctl.audio; a.fx[it.ordinal] = if (a.fx[it.ordinal] > 0.5f) 0f else 1f; a.save() }
+            id == "bov:0" || id == "bov:1" -> { ctl.audio.fx[Fx.FLUTTER.ordinal] = if (id == "bov:1") 1f else 0f; ctl.audio.save() }
+            id == "reset:tab" -> ctl.audio.resetFx(sound.st.shownTab().all)
+            id == "reset:car" -> confirm("Put every ${ENGINES[ctl.snd.engine].code} sound back to stock?") { ctl.audio.resetFx() }
             id == "out" -> pickOutput()
             id == "menu" -> soundMenu()
             id == "link" -> toast(if (ctl.ui.linkText == "LIVE") "Connected to your car" else "Key on, physical dial unplugged, then tap Connect if Android asks about ${ctl.ssid()}")
@@ -212,6 +222,7 @@ class HomeActivity : Activity() {
         val s = ctl.sp; val focus = s.getBoolean("snd.focus", false); val demo = s.getBoolean("demo", false)
         val items = arrayOf(
             if (ctl.snd.realRpm) "Revs: same rpm as my car  (tap to scale)" else "Revs: scaled, my redline = their redline  (tap for same rpm)",
+            if (ctl.audio.loud) "Loudness: MAX, for small speakers  (tap for natural)" else "Loudness: natural  (tap for MAX)",
             "Demo drive (no car needed): ${if (demo) "ON" else "off"}",
             "No sound? Take over the unit's audio: ${if (focus) "ON" else "off"}",
             "My car: ${ctl.brain.car.full}",
@@ -221,12 +232,13 @@ class HomeActivity : Activity() {
         AlertDialog.Builder(this, DLG).setTitle("Engine sound").setItems(items) { _, w ->
             when (w) {
                 0 -> ctl.setRealRpm(!ctl.snd.realRpm)
-                1 -> { s.edit().putBoolean("demo", !demo).apply(); ctl.restart() }
-                2 -> { s.edit().putBoolean("snd.focus", !focus).apply(); if (ctl.audio.running) { ctl.audio.stop(); ctl.audio.start() } }
-                3, 4 -> gaugeMenu()
-                5 -> AlertDialog.Builder(this, DLG).setTitle("About the sound").setMessage(
+                1 -> ctl.audio.setLoud(!ctl.audio.loud)
+                2 -> { s.edit().putBoolean("demo", !demo).apply(); ctl.restart() }
+                3 -> { s.edit().putBoolean("snd.focus", !focus).apply(); if (ctl.audio.running) { ctl.audio.stop(); ctl.audio.start() } }
+                4, 5 -> gaugeMenu()
+                6 -> AlertDialog.Builder(this, DLG).setTitle("About the sound").setMessage(
                     "Every cylinder is simulated from your live revs, throttle and manifold pressure. Processor use: ${(ctl.audio.cpu * 100).toInt()}% of one core.\n\n" +
-                    "Gas physics and exhaust recordings from engine-sim by Ange Yaghi (MIT licence):\n\n" + licence()).setPositiveButton("OK", null).show()
+                    "Nothing you hear is a recording.\n\nGas physics adapted from engine-sim by Ange Yaghi (MIT licence):\n\n" + licence()).setPositiveButton("OK", null).show()
             }
         }.show()
     }

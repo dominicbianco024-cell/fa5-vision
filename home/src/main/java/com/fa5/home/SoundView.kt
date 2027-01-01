@@ -6,6 +6,7 @@ import android.view.MotionEvent
 import android.view.View
 import com.redline.hu.gfx.AndroidGfx
 import com.redline.hu.snd.ENGINES
+import com.redline.hu.snd.Fx
 
 /** The engine sound page: picks engines, drags sliders, and a gas pad you can hold while touching anything else. */
 class SoundView(ctx: Context, private val ctl: RedlineCtl) : View(ctx) {
@@ -27,7 +28,8 @@ class SoundView(ctx: Context, private val ctl: RedlineCtl) : View(ctx) {
         st.throttle = b.throttle; st.load = b.load; st.redline = b.car.redline; st.tachMax = b.car.tachMax
         st.link = ctl.ui.linkText; st.linkColor = ctl.ui.linkColor; st.hz = ctl.ui.linkHz; st.out = a.outName
         st.manual = b.manual; st.pedal = b.pedal; st.spool = a.spool
-        st.vol = a.volume; st.pops = a.pops; st.mix = a.mix; st.ind = a.induction
+        st.vol = a.volume; st.mix = a.mix
+        a.fx.copyInto(st.fx)
         val f = a.fired; a.fired = 0
         for (i in st.glow.indices) st.glow[i] = (st.glow[i] - dt * 9f).coerceAtLeast(0f)
         ENGINES[b.engine].fires.forEachIndexed { i, pos -> if (f shr i and 1 != 0) st.glow[pos] = 1f }
@@ -43,7 +45,10 @@ class SoundView(ctx: Context, private val ctl: RedlineCtl) : View(ctx) {
     private fun slide(id: String, x: Float) {
         val b = face.hits.firstOrNull { it.id == id } ?: return
         val v = ((x - b.x - 20) / (b.w - 40)).coerceIn(0f, 1f); val a = ctl.audio
-        when (id) { "sl:vol" -> a.volume = v; "sl:pops" -> a.pops = v; "sl:mix" -> a.mix = v; "sl:ind" -> a.induction = v }
+        when (id) {
+            "sl:vol" -> a.volume = v; "sl:mix" -> a.mix = v
+            else -> Fx.values().firstOrNull { "sl:fx:${it.key}" == id }?.let { a.fx[it.ordinal] = it.from(v) }
+        }
     }
     private fun gas(y: Float) { val b = face.hits.firstOrNull { it.id == "gas" } ?: return; ctl.snd.pedal = ((b.y + b.h - y) / b.h * 1.15f).coerceIn(0.12f, 1f) }
 

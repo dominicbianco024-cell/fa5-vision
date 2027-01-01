@@ -10,28 +10,34 @@ import android.media.AudioManager
 import android.media.AudioTrack
 import android.os.Build
 import android.os.Process
+import com.redline.hu.snd.ENGINES
+import com.redline.hu.snd.Fx
 import com.redline.hu.snd.SoundBrain
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 internal object EngineNative {
     val ok: Boolean = try { System.loadLibrary("fa5engine"); true } catch (_: Throwable) { false }
     @JvmStatic external fun create(): Long
     @JvmStatic external fun destroy(h: Long)
-    @JvmStatic external fun loadIr(h: Long, id: Int, pcm: ShortArray)
     @JvmStatic external fun engine(h: Long, i: Int)
-    @JvmStatic external fun live(h: Long, rpm: Float, thr: Float, load: Float, warm: Float, ign: Boolean)
-    @JvmStatic external fun mix(h: Long, vol: Float, pops: Float, mix: Float, ind: Float, steps: Int)
+    @JvmStatic external fun live(h: Long, rpm: Float, own: Float, thr: Float, load: Float, warm: Float, ign: Boolean)
+    @JvmStatic external fun mix(h: Long, vol: Float, mix: Float, loud: Float, steps: Int)
+    @JvmStatic external fun fx(h: Long, v: FloatArray)
     @JvmStatic external fun render(h: Long, out: FloatArray, frames: Int)
     @JvmStatic external fun read(h: Long, out: FloatArray): Int
 }
 
 /** Plays the simulated engine. One thread: read the car, simulate 5 ms of sound, hand it to the speaker. */
 class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, private val brain: SoundBrain) {
-    @Volatile var volume = sp.getFloat("snd.vol", 0.8f)
-    @Volatile var pops = sp.getFloat("snd.pops", 0.6f)
+    @Volatile var volume = sp.getFloat("snd.vol2", 1f)
+    /** Pushed as loud as a small speaker goes, instead of the natural range between idle and flat out. */
+    @Volatile var loud = sp.getBoolean("snd.loud", true); private set
+    fun setLoud(on: Boolean) { loud = on; sp.edit().putBoolean("snd.loud", on).apply() }
     @Volatile var mix = sp.getFloat("snd.mix", 0.8f)
-    @Volatile var induction = sp.getFloat("snd.ind", 0.6f)
+
+    /** Every sound's settings, per car, indexed by [Fx]. */
+    private val tunes = Array(ENGINES.size) { i -> FloatArray(Fx.values().size) { val f = Fx.values()[it]; sp.getFloat("tune.$i.${f.key}", f.def(i)) } }
+    /** Settings of the car that is picked right now. */
+    val fx: FloatArray get() = tunes[brain.engine]
 
     @Volatile var level = 0f; private set
     @Volatile var spool = 0f; private set
@@ -46,7 +52,13 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
     private var focus: AudioFocusRequest? = null
     @Volatile private var reroute = false
 
-    fun save() { sp.edit().putFloat("snd.vol", volume).putFloat("snd.pops", pops).putFloat("snd.mix", mix).putFloat("snd.ind", induction).apply() }
+    fun save() {
+        val e = sp.edit().putFloat("snd.vol2", volume).putFloat("snd.mix", mix); val i = brain.engine
+        for (f in Fx.values()) { val k = "tune.$i.${f.key}"; if (tunes[i][f.ordinal] == f.def(i)) e.remove(k) else e.putFloat(k, tunes[i][f.ordinal]) }
+        e.apply()
+    }
+    /** Back to the real car: one sound, or everything. */
+    fun resetFx(only: List<Fx> = Fx.values().toList()) { val i = brain.engine; for (f in only) tunes[i][f.ordinal] = f.def(i); save() }
 
     fun start() {
         if (running) return
@@ -125,7 +137,6 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
         val h = EngineNative.create()
         var track: AudioTrack? = null
         try {
-            for (i in 0 until 5) EngineNative.loadIr(h, i, wav("engine_sound/ir$i.wav"))
             val buf = FloatArray(FRAMES * 2); val pcm = ShortArray(FRAMES * 2); val info = FloatArray(2)
             var busy = 0.0; var n = 0; var fails = 0
             while (running) {                        // one pass per opened output; unplugging a cable lands back here
@@ -141,8 +152,9 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
                     val t0 = System.nanoTime()
                     brain.tick(System.currentTimeMillis())
                     EngineNative.engine(h, brain.engine)
-                    EngineNative.live(h, brain.rpm, brain.throttle, brain.load, brain.warm, brain.ignition)
-                    EngineNative.mix(h, volume, pops, mix, induction, 1)
+                    EngineNative.live(h, brain.rpm, brain.carRpm, brain.throttle, brain.load, brain.warm, brain.ignition)
+                    EngineNative.mix(h, volume, mix, if (loud) 1f else 0f, 1)
+                    EngineNative.fx(h, fx)
                     EngineNative.render(h, buf, FRAMES)
                     busy += ((System.nanoTime() - t0) / BLOCK_NS - busy) * 0.02
                     val w = if (float) t.write(buf, 0, buf.size, AudioTrack.WRITE_BLOCKING) else {
@@ -170,13 +182,6 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
             try { track?.pause(); track?.flush(); track?.release() } catch (_: Exception) { }
             EngineNative.destroy(h)
         }
-    }
-
-    private fun wav(name: String): ShortArray {
-        val b = ctx.assets.open(name).use { it.readBytes() }
-        val s = ShortArray((b.size - 44) / 2)
-        ByteBuffer.wrap(b, 44, s.size * 2).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(s)
-        return s
     }
 
     private companion object { const val RATE = 48000; const val FRAMES = 256; const val BLOCK_NS = FRAMES * 1e9 / RATE }

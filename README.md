@@ -17,10 +17,14 @@ Everything runs on the head unit with no internet: ONNX Runtime on the CPU, with
 
 ## FA5 Home: engine sound
 
-**SOUND** on the FA5 Home screen plays another car's engine from your own revs. Twelve engines, each simulated cylinder by cylinder in real time (`home/src/main/cpp`), driven by rpm, throttle and manifold pressure from the OBD adapter. `SoundBrain.kt` predicts rpm between adapter replies so blips and rev matches land on time. It keeps playing in the background while CarPlay or any other app is open.
+**SOUND** on the FA5 Home screen plays another car's engine from your own revs, or adds effects to your real one. Twelve engines, each simulated cylinder by cylinder in real time (`home/src/main/cpp`), driven by rpm, throttle and manifold pressure from the OBD adapter. `SoundBrain.kt` predicts rpm between adapter replies so blips and rev matches land on time. It keeps playing in the background while CarPlay or any other app is open.
 
 - Off-car tools: `tools/engine_sound` renders the simulator to audio and tests rev tracking against a pretend adapter; `tools/preview` draws the screens on a PC.
-- Gas-flow and combustion equations and the exhaust impulse responses come from [engine-sim](https://github.com/ange-yaghi/engine-sim) by Ange Yaghi (MIT, licence in `home/src/main/assets/engine_sound`).
+- **TUNE** has one tab per sound: exhaust, intake, turbo, blow-off, supercharger, burble, pops + bangs, mechanical. Each has its own sliders (burble: loudness, aggression, start rpm, length, tone, decel / shifts), and every car keeps its own settings. 100% is the real car; sounds a car never had can be added. `Fx` in `SoundBrain.kt` and `Synth::Fx` in `engine_synth.h` must stay in the same order.
+- **MY K20** plays no engine at all. It only adds burble, pops, turbo, blow-off, supercharger and gear whine over the real car.
+- **Loudness** (in the page's menu) is MAX by default: a look-ahead limiter and a sub-bass cut get the most out of a small party speaker. Natural keeps the real gap between idle and flat out.
+- No recordings ship in the app. Real cars were only measured (tone balance and texture) so the simulator could be set to match; the reverb is generated too.
+- Gas-flow and combustion equations come from [engine-sim](https://github.com/ange-yaghi/engine-sim) by Ange Yaghi (MIT, licence in `home/src/main/assets/engine_sound`).
 
 ## Build the APK (pick one)
 

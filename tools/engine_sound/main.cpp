@@ -7,27 +7,23 @@
 #include <string>
 using namespace fa5;
 
-static bool readWav(const std::string& p, std::vector<int16_t>& o) {
-    FILE* f = fopen(p.c_str(), "rb"); if (!f) return false;
-    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 44, SEEK_SET); o.resize((n - 44) / 2);
-    size_t r = fread(o.data(), 2, o.size(), f); fclose(f); return r == o.size();
-}
 static void overrides(Spec& s) {   // SET="steep=0.4,air=3000" tries a value without rebuilding
     const char* v = getenv("SET"); if (!v) return; std::string t = v;
     struct { const char* n; double* p; } m[] = {{"steep", &s.steep}, {"air", &s.air}, {"body", &s.body}, {"breath", &s.breath}, {"pulseLp", &s.pulseLp}, {"muff", &s.muff},
         {"muffLen", &s.muffLen}, {"muffLoss", &s.muffLoss}, {"tail", &s.tail}, {"wet", &s.wet}, {"vary", &s.vary}, {"cross", &s.cross}, {"midLen", &s.midLen}, {"primLen", &s.primLen},
-        {"bright", &s.bright}, {"lope", &s.lope}, {"brap", &s.brap}, {"intake", &s.intake}, {"mech", &s.mech}, {"turb", &s.turb}, {"advLow", &s.advLow}, {"airbox", &s.airbox}, {"blower", &s.blower}, {"jitter", &s.jitter}, {"softLp", &s.softLp}, {"valved", &s.valved}, {"reflect", &s.reflect}};
+        {"ordH", &s.ordH}, {"ord1", &s.ord1}, {"ord2", &s.ord2}, {"drift", &s.drift}, {"grit", &s.grit}, {"bright", &s.bright}, {"lope", &s.lope}, {"brap", &s.brap}, {"intake", &s.intake}, {"mech", &s.mech}, {"turb", &s.turb}, {"advLow", &s.advLow}, {"airbox", &s.airbox}, {"blower", &s.blower}, {"jitter", &s.jitter}, {"softLp", &s.softLp}, {"valved", &s.valved}, {"reflect", &s.reflect}, {"ring", &s.ring}, {"primD", &s.primD}, {"midD", &s.midD}};
     size_t a = 0; while (a < t.size()) { size_t b = t.find(',', a); if (b == std::string::npos) b = t.size(); std::string kv = t.substr(a, b - a); a = b + 1;
         size_t q = kv.find('='); std::string k = kv.substr(0, q); double x = atof(kv.c_str() + q + 1);
-        if (k == "ir") s.ir = (int)x; else for (auto& e : m) if (k == e.n) *e.p = x; }
+        if (k.size() > 2 && k.compare(0, 2, "eq") == 0) { int i = atoi(k.c_str() + 3); if (i >= 0 && i < 12) (k[2] == 'Q' ? s.eqQ : k[2] == 'H' ? s.eqH : s.eqL)[i] = x; } else for (auto& e : m) if (k == e.n) *e.p = x; }
 }
-int main(int argc, char** argv) {   // main <irDir> <engine> <trace.csv: t,rpm,thr,load[,ign]> <out.f32> [pops mix induction] 
-    Synth s; const std::string ir = argv[1];
-    for (int i = 0; i < 5; ++i) { std::vector<int16_t> w; if (readWav(ir + "/ir" + std::to_string(i) + ".wav", w)) s.loadIr(i, w.data(), (int)w.size()); }
+int main(int argc, char** argv) {   // main <unused> <engine> <trace.csv: t,rpm,thr,load[,ign]> <out.f32> [pops mix induction] 
+    Synth s;
     int e = atoi(argv[2]); overrides(const_cast<Spec&>(specs()[e])); s.setEngine(e);
-    if (argc > 5) s.popLevel = atof(argv[5]); if (argc > 6) s.mix = atof(argv[6]); if (argc > 7) s.induction = atof(argv[7]);
+    if (argc > 6) s.mix = atof(argv[6]); if (argc > 7) s.induction = atof(argv[7]);
     if (getenv("SUB")) s.fluidSteps = atoi(getenv("SUB"));
-    s.volume = 1.0f;
+    s.volume = 1.0f; if (getenv("LOUD")) s.loud = atof(getenv("LOUD"));
+    { float d[Synth::FX_COUNT]; Synth::defaults(e, d); d[Synth::POPS] = argc > 5 ? atof(argv[5]) : 0.6f; d[Synth::BURBLE] = 0; for (int i = 0; i < Synth::FX_COUNT; ++i) s.fx[i] = d[i]; }
+    if (const char* f = getenv("FX")) for (const char* q = f; q && *q; q = strchr(q, ',') ? strchr(q, ',') + 1 : nullptr) { int i; float v; if (sscanf(q, "%d=%f", &i, &v) == 2 && i >= 0 && i < Synth::FX_COUNT) s.fx[i] = v; }   // FX="5=0.8,7=3000": Synth::Fx ids
     std::vector<std::array<double, 5>> tr; FILE* f = fopen(argv[3], "r"); char ln[256];
     while (fgets(ln, 256, f)) { std::array<double, 5> a{0, 0, 0, 0, 1}; if (sscanf(ln, "%lf,%lf,%lf,%lf,%lf", &a[0], &a[1], &a[2], &a[3], &a[4]) >= 4) tr.push_back(a); }
     fclose(f);

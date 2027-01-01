@@ -6,6 +6,9 @@ import com.redline.hu.gfx.Face
 import com.redline.hu.gfx.Gfx
 import com.redline.hu.snd.ENGINES
 import com.redline.hu.snd.EngineInfo
+import com.redline.hu.snd.Fx
+import com.redline.hu.snd.MY_K20
+import com.redline.hu.snd.SoundTab
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -21,9 +24,14 @@ class SoundState {
     var link = ""; var linkColor = C.DIMMER; var hz = 0f
     var out = ""
     var manual = false; var pedal = 0f; var level = 0f; var spool = 0f
-    var vol = .8f; var pops = .6f; var mix = .8f; var ind = .6f
+    var vol = .8f; var mix = .8f
     val glow = FloatArray(12)          // per cylinder, 1 = just fired
-    var gear = 0; var mph = 0
+    var fx = FloatArray(Fx.values().size) { Fx.values()[it].def(0) }      // the picked car's settings
+    var tuning = false                 // TUNE page instead of the car list
+    var tab = SoundTab.EXHAUST
+    fun v(f: Fx) = fx[f.ordinal]
+    /** The open tab, or the first one this car has. */
+    fun shownTab() = SoundTab.of(engine).let { if (tab in it) tab else it[0] }
 }
 
 /** Draws the engine sound page in a 1280-wide virtual space. Pure drawing, so it can be previewed off the car. */
@@ -49,13 +57,14 @@ class SoundFace {
         val on = s.on; val pr = pressed == "power"
         g.round(lx, pillY, LW, pillH, pillH / 2, if (on) C.RED else if (pr) 0xFF2A1114.toInt() else 0xFF1C0A0C.toInt())
         g.roundStroke(lx, pillY, LW, pillH, pillH / 2, 1.8f, C.RED)
-        g.text(if (on) "STOP ENGINE" else "START ENGINE", lx + LW / 2, pillY + pillH / 2 + 8, Face.COND_BOLD, 25f, C.TEXT, Align.CENTER, 0.14f)
+        g.text(if (e.fxOnly) (if (on) "STOP EFFECTS" else "START EFFECTS") else if (on) "STOP ENGINE" else "START ENGINE", lx + LW / 2, pillY + pillH / 2 + 8, Face.COND_BOLD, 25f, C.TEXT, Align.CENTER, 0.14f)
         hits.add(Box("power", lx, pillY, LW, pillH))
 
         // ---- throttle and load bars
         val by = pillY - 48
+        val boost = if (e.fxOnly) s.v(Fx.TURBO) > 0 || s.v(Fx.BOV) > 0 else e.config.contains("TURBO") || e.config.contains("SINGLE") || s.spool > 0.01f
         bar(g, lx, by, LW / 2 - 10, "THROTTLE", s.throttle, C.TEXT)
-        bar(g, lx + LW / 2 + 10, by, LW / 2 - 10, if (e.config.contains("TURBO") || e.config.contains("SINGLE") || s.spool > 0.01f) "BOOST" else "LOAD", if (s.spool > 0.01f) s.spool else s.load, C.RED)
+        bar(g, lx + LW / 2 + 10, by, LW / 2 - 10, if (boost) "BOOST" else "LOAD", if (boost) s.spool else s.load, C.RED)
 
         // ---- tach
         val top = pad + 66; val room = by - 18 - top
@@ -65,16 +74,26 @@ class SoundFace {
         // ---- engine cards
         val gx = lx + LW + 28; val gw = W - pad - gx; val gap = 12f
         val stripH = 138f; val stripY = H - pad - stripH
-        val gy = pad + 62; val ch = (stripY - 18 - gy - gap * 2) / 3; val cw = (gw - gap * 3) / 4
-        for (i in ENGINES.indices) card(g, gx + (i % 4) * (cw + gap), gy + (i / 4) * (ch + gap), cw, ch, i, s)
+        val top0 = pad + 62
+        if (s.tuning) tune(g, gx, top0, gw, stripY - 14 - top0, s)
+        else {
+            // my own engine sits on top: nothing simulated, just the add-ons
+            val k20H = 50f; myEngine(g, gx, top0, gw, k20H, s)
+            val gy = top0 + k20H + gap; val ch = (stripY - 18 - gy - gap * 2) / 3; val cw = (gw - gap * 3) / 4
+            for (i in 0 until 12) card(g, gx + (i % 4) * (cw + gap), gy + (i / 4) * (ch + gap), cw, ch, i, s)
+        }
 
         // ---- sliders + gas pad
-        val padW = 176f; val sw = (gw - padW - 24 - 24) / 2
-        val sy2 = stripY + stripH / 2 + 4
+        val padW = 176f; val sy2 = stripY + stripH / 2 + 4; val sw = (gw - padW - 24 - 24) / 2; val x2 = gx + sw + 24
         slider(g, "vol", "VOLUME", gx, stripY, sw, s.vol, "", "")
-        slider(g, "mix", "MIX", gx + sw + 24, stripY, sw, s.mix, "CABIN", "TAILPIPE")
-        slider(g, "pops", "POPS", gx, sy2, sw, s.pops, "", "")
-        slider(g, "ind", "INTAKE + TURBO", gx + sw + 24, sy2, sw, s.ind, "", "")
+        slider(g, "mix", "MIX", x2, stripY, sw, s.mix, "CABIN", "TAILPIPE")
+        if (s.tuning) {
+            button(g, "reset:tab", "RESET ${s.shownTab().title}", gx, sy2 + 8, sw, 48f)
+            button(g, "reset:car", "RESET ${e.code}", x2, sy2 + 8, sw, 48f)
+        } else {
+            fxSlider(g, if (e.fxOnly) Fx.BURBLE else Fx.EXH, if (e.fxOnly) "BURBLE" else "EXHAUST", gx, sy2, sw, s)
+            fxSlider(g, Fx.POPS, "POPS + BANGS", x2, sy2, sw, s)
+        }
         gas(g, W - pad - padW, stripY, padW, stripH, s)
     }
 
@@ -88,6 +107,16 @@ class SoundFace {
         val w = g.textWidth("ENGINE SOUND", Face.COND_BLACK_IT, 36f, 0.01f)
         for (i in 0 until 3) { val q = x + w + 12 + i * 11f; g.fillPoly(floatArrayOf(q + 8, pad + 5, q + 15, pad + 5, q + 7, pad + 33, q, pad + 33), 4, C.a(C.RED, 1f - i * 0.3f)) }
 
+        // car list <-> tune
+        val sx = pad + 428; val sw = 314f; val half = sw / 2
+        g.round(sx, pad - 4, sw, 50f, 25f, 0xFF131317.toInt()); g.roundStroke(sx, pad - 4, sw, 50f, 25f, 1.5f, 0xFF2A2A31.toInt())
+        for (i in 0..1) {
+            val sel = s.tuning == (i == 1); val p = pressed == "mode:$i"
+            if (sel || p) g.round(sx + 4 + i * half, pad, half - 8, 42f, 21f, if (sel) C.RED else 0xFF2A1114.toInt())
+            g.text(if (i == 0) "CARS" else "TUNE", sx + half * i + half / 2, pad + 28, Face.COND_BOLD, 21f, if (sel) C.TEXT else C.DIM, Align.CENTER, 0.12f)
+            hits.add(Box("mode:$i", sx + i * half, pad - 14, half, 66f))
+        }
+
         // right side: menu, output, link
         var r = W - pad
         r -= 50; val m = pressed == "menu"
@@ -97,7 +126,7 @@ class SoundFace {
         r = chip(g, "out", r - 12, pad, "OUT", s.out.ifEmpty { "HEAD UNIT" }, C.TEXT)
         val t = if (s.manual) "PEDAL" else s.link
         r = chip(g, "link", r - 10, pad, "", t + if (!s.manual && s.hz > 1) "  ${s.hz.roundToInt()} HZ" else "", if (s.manual) C.AMBER else s.linkColor)
-        if (s.error.isNotEmpty()) g.text(s.error.take(40), r - 16, pad + 27, Face.SANS_SEMI, 14f, C.AMBER, Align.RIGHT, 0.08f)
+        if (s.error.isNotEmpty()) g.text(s.error.take(40), W - pad, pad + 61, Face.SANS_SEMI, 11f, C.AMBER, Align.RIGHT, 0.08f)
     }
 
     private fun chip(g: Gfx, id: String, right: Float, pad: Float, key: String, v: String, col: Int): Float {
@@ -145,18 +174,39 @@ class SoundFace {
         g.text("RPM", 0f, R * 0.235f, Face.SANS_SEMI, R * 0.072f, C.DIMMER, Align.CENTER, 0.3f)
         // what you're hearing
         g.text(e.code, 0f, R * 0.60f, Face.COND_BLACK_IT, R * 0.20f, C.TEXT)
-        g.text(if (s.simRpm < 50) "READY" else "%,d RPM".format((s.simRpm / 10).roundToInt() * 10), 0f, R * 0.735f, Face.COND_SEMI, R * 0.105f, C.RED, Align.CENTER, 0.06f)
+        g.text(if (e.fxOnly) "ADD-ONS ONLY" else if (s.simRpm < 50) "READY" else "%,d RPM".format((s.simRpm / 10).roundToInt() * 10), 0f, R * 0.735f, Face.COND_SEMI, R * 0.105f, C.RED, Align.CENTER, 0.06f)
         g.restore()
+    }
+
+    private fun myEngine(g: Gfx, x: Float, y: Float, w: Float, h: Float, s: SoundState) {
+        val e = ENGINES[MY_K20]; val sel = s.engine == MY_K20; val on = pressed == "eng:$MY_K20"
+        g.round(x, y, w, h, 18f, if (sel) 0xFF260B0E.toInt() else if (on) 0xFF1E0D0F.toInt() else 0xFF101014.toInt())
+        g.roundStroke(x, y, w, h, 18f, if (sel) 2.4f else 1.4f, if (sel || on) C.RED else 0xFF26262C.toInt())
+        g.text(e.code, x + 15, y + 36, Face.COND_BLACK_IT, 32f, if (sel) C.TEXT else 0xFFDADADD.toInt(), Align.LEFT, 0.01f)
+        val tx = x + 15 + g.textWidth(e.code, Face.COND_BLACK_IT, 32f, 0.01f) + 20
+        g.text(e.car, tx, y + 22, Face.SANS_SEMI, 13f, if (sel) C.TEXT else C.DIM, Align.LEFT, 0.05f)
+        g.text(e.config, tx, y + 39, Face.SANS_MED, 11.5f, if (sel) C.RED else C.DIMMER, Align.LEFT, 0.06f)
+        hits.add(Box("eng:$MY_K20", x, y, w, h))
+        var r = x + w - 12
+        // what's switched on
+        if (sel) for (t in SoundTab.of(MY_K20).reversed()) {
+            val name = t.title.substringBefore(" "); val lit = s.v(t.level) > 0; val tw = g.textWidth(name, Face.SANS_SEMI, 11.5f, 0.08f) + 18
+            r -= tw
+            g.round(r, y + 12, tw, 26f, 13f, if (lit) (if (sel) 0xFF6A1016.toInt() else 0xFF3A1216.toInt()) else 0xFF17171B.toInt())
+            g.text(name, r + tw / 2, y + 29.5f, Face.SANS_SEMI, 11.5f, if (lit) C.TEXT else 0xFF55555C.toInt(), Align.CENTER, 0.08f)
+            r -= 6
+        }
     }
 
     private fun card(g: Gfx, x: Float, y: Float, w: Float, h: Float, i: Int, s: SoundState) {
         val e = ENGINES[i]; val sel = i == s.engine; val on = pressed == "eng:$i"
         g.round(x, y, w, h, 18f, if (sel) 0xFF260B0E.toInt() else if (on) 0xFF1E0D0F.toInt() else 0xFF101014.toInt())
         g.roundStroke(x, y, w, h, 18f, if (sel) 2.4f else 1.4f, if (sel || on) C.RED else 0xFF26262C.toInt())
-        g.text(e.code, x + 15, y + 37, Face.COND_BLACK_IT, 32f, if (sel) C.TEXT else 0xFFDADADD.toInt(), Align.LEFT, 0.01f)
-        g.text(e.car, x + 16, y + h - 32, Face.SANS_SEMI, 13f, if (sel) C.TEXT else C.DIM, Align.LEFT, 0.05f)
-        g.text(e.config, x + 16, y + h - 14, Face.SANS_MED, 11.5f, if (sel) C.RED else C.DIMMER, Align.LEFT, 0.06f)
-        layout(g, x + w - 16, y + 27, e.layout, if (sel && s.on) s.glow else null, sel)
+        val tight = h < 92f                              // shorter screens
+        g.text(e.code, x + 15, y + (if (tight) 30f else 37f), Face.COND_BLACK_IT, if (tight) 27f else 32f, if (sel) C.TEXT else 0xFFDADADD.toInt(), Align.LEFT, 0.01f)
+        g.text(e.car, x + 16, y + h - (if (tight) 29f else 32f), Face.SANS_SEMI, 13f, if (sel) C.TEXT else C.DIM, Align.LEFT, 0.05f)
+        g.text(e.config, x + 16, y + h - (if (tight) 12f else 14f), Face.SANS_MED, 11.5f, if (sel) C.RED else C.DIMMER, Align.LEFT, 0.06f)
+        layout(g, x + w - 16, y + (if (tight) 21f else 27f), e.layout, if (sel && s.on) s.glow else null, sel)
         hits.add(Box("eng:$i", x, y, w, h))
     }
 
@@ -180,10 +230,81 @@ class SoundFace {
         }
     }
 
-    private fun slider(g: Gfx, id: String, label: String, x: Float, y: Float, w: Float, v: Float, lo: String, hi: String) {
+    /** One tab per sound, and that sound's own sliders. */
+    private fun tune(g: Gfx, x: Float, y: Float, w: Float, h: Float, s: SoundState) {
+        val tabs = SoundTab.of(s.engine); val open = s.shownTab()
+        val cols = if (tabs.size > 6) 4 else 3; val gap = 8f; val tw = (w - gap * (cols - 1)) / cols; val th = 48f
+        for ((i, t) in tabs.withIndex()) {
+            val tx = x + (i % cols) * (tw + gap); val ty = y + (i / cols) * (th + gap); val sel = t == open; val p = pressed == "tab:${t.name}"; val lv = s.v(t.level)
+            g.round(tx, ty, tw, th, 15f, if (sel) 0xFF3A0D11.toInt() else if (p) 0xFF1E0D0F.toInt() else 0xFF131317.toInt())
+            g.roundStroke(tx, ty, tw, th, 15f, if (sel) 2.2f else 1.4f, if (sel || p) C.RED else 0xFF2A2A31.toInt())
+            g.text(t.title, tx + 15, ty + 31, Face.COND_BOLD, 20f, if (sel) C.TEXT else if (lv > 0) 0xFFD2D2D6.toInt() else C.DIMMER, Align.LEFT, 0.04f)
+            g.text(shown(t.level, lv, s.engine), tx + tw - 14, ty + 30.5f, Face.COND_SEMI, 17f, if (lv <= 0) 0xFF55555C.toInt() else if (sel) C.TEXT else C.DIM, Align.RIGHT)
+            hits.add(Box("tab:${t.name}", tx - 2, ty - 4, tw + 4, th + 8))
+        }
+        val rows0 = (tabs.size + cols - 1) / cols; val py = y + rows0 * (th + gap) + 4; val ph = y + h - py
+        g.round(x, py, w, ph, 18f, 0xFF0E0E11.toInt()); g.roundStroke(x, py, w, ph, 18f, 1.4f, 0xFF26262C.toInt())
+
+        // sliders in two columns; on/off switches share one cell
+        val sl = open.all.filter { it.kind != Fx.Kind.SWITCH }; val sw = open.all.filter { it.kind == Fx.Kind.SWITCH }
+        val cells = sl.size + (if (sw.isEmpty()) 0 else 1); val rows = (cells + 1) / 2
+        val inX = 24f; val cg = 40f; val cw = (w - inX * 2 - cg) / 2
+        val rh = min(88f, (ph - 20) / rows); val y0 = py + (ph - rh * rows) / 2 + (rh - 54) / 2
+        for ((i, f) in sl.withIndex()) fxSlider(g, f, name(open, f, s.engine), x + inX + (i % 2) * (cw + cg), y0 + (i / 2) * rh, cw, s)
+        if (sw.isNotEmpty()) {
+            val i = sl.size; val cx = x + inX + (i % 2) * (cw + cg); val cy = y0 + (i / 2) * rh
+            val bov = open == SoundTab.BLOWOFF; val n = if (bov) 2 else sw.size; val bw = (cw - 8f * (n - 1)) / n
+            g.text(if (bov) "STYLE" else "PLAY ON", cx, cy + 11, Face.SANS_SEMI, 13f, C.DIM, Align.LEFT, 0.16f)
+            for (k in 0 until n) {
+                val bx = cx + k * (bw + 8)
+                if (bov) toggle(g, "bov:$k", if (k == 0) "PSSH" else "STU-TU-TU", bx, cy + 19, bw, 38f, (s.v(Fx.FLUTTER) > .5f) == (k == 1), false)
+                else toggle(g, "tg:${sw[k].key}", when (sw[k]) { Fx.ON_DECEL, Fx.P_DECEL -> "DECEL"; Fx.ON_LIMIT -> "LIMITER"; else -> if (n > 2) "SHIFTS" else "SHIFTS + REVS" }, bx, cy + 19, bw, 38f, s.v(sw[k]) > .5f)
+            }
+        }
+    }
+
+    private fun name(t: SoundTab, f: Fx, engine: Int) = when (f) {
+        Fx.BASS -> "BASS"; Fx.GROWL -> "GROWL"; Fx.RASP -> "RASP"; Fx.ROUGH -> "ROUGHNESS"
+        Fx.B_AGGRO -> "AGGRESSION"; Fx.B_RPM, Fx.P_RPM -> "STARTS AT"; Fx.B_SECS -> "LASTS"; Fx.B_TONE, Fx.I_TONE -> "TONE"; Fx.S_PITCH -> "PITCH"
+        Fx.P_RATE -> "HOW OFTEN"; Fx.P_BANG -> "BANG SIZE"; Fx.T_SIZE -> "TURBO SIZE"
+        Fx.VALVES -> "VALVETRAIN"; Fx.STARTER -> "STARTER MOTOR"; Fx.GEAR -> if (t == SoundTab.GEARS) "LOUDNESS" else "GEAR WHINE"
+        else -> if (t.level == f && engine != MY_K20 && f.def(engine) == 0f) "LOUDNESS  (ADD-ON)" else "LOUDNESS"
+    }
+
+    private fun shown(f: Fx, v: Float, engine: Int): String = when (f.kind) {
+        Fx.Kind.RPM -> "%,d".format(v.roundToInt())
+        Fx.Kind.SECS -> if (v > 5.9f) "WHOLE DECEL" else "%.1f s".format(v)
+        Fx.Kind.TONE -> if (v < .4f) "DEEP" else if (v > .6f) "SHARP" else "MID"
+        Fx.Kind.SIZE -> if (v < .4f) "SMALL" else if (v > .6f) "BIG" else "MID"
+        Fx.Kind.TRIM -> ((v - .5f) * 200).roundToInt().let { if (it == 0) "STOCK" else if (it > 0) "+$it" else "$it" }
+        else -> if (v <= 0f) "OFF" else if (f.real(engine)) "${(v * 200).roundToInt()}%" else "${(v * 100).roundToInt()}"
+    }
+
+    private fun button(g: Gfx, id: String, label: String, x: Float, y: Float, w: Float, h: Float) {
+        val p = pressed == id
+        g.round(x, y, w, h, h / 2, if (p) 0xFF2A1114.toInt() else 0xFF131317.toInt()); g.roundStroke(x, y, w, h, h / 2, 1.6f, if (p) C.RED else 0xFF34343B.toInt())
+        g.text(label, x + w / 2, y + h / 2 + 7, Face.COND_BOLD, 19f, C.DIM, Align.CENTER, 0.08f)
+        hits.add(Box(id, x, y - 4, w, h + 8))
+    }
+
+    private fun toggle(g: Gfx, id: String, label: String, x: Float, y: Float, w: Float, h: Float, on: Boolean, lamp: Boolean = true) {
+        g.round(x, y, w, h, h / 2, if (on) 0xFF3A0D11.toInt() else 0xFF17171B.toInt()); g.roundStroke(x, y, w, h, h / 2, 1.7f, if (on || pressed == id) C.RED else 0xFF2E2E35.toInt())
+        val tw = g.textWidth(label, Face.COND_BOLD, 18f, 0.05f); val lx = if (lamp) 18f else 0f; val sx = x + (w - tw - lx) / 2
+        if (lamp) g.circle(sx + 4, y + h / 2, 4.5f, if (on) C.RED else 0xFF3A3A42.toInt())
+        g.text(label, sx + lx, y + h / 2 + 6.5f, Face.COND_BOLD, 18f, if (on) C.TEXT else C.DIMMER, Align.LEFT, 0.05f)
+        hits.add(Box(id, x, y - 6, w, h + 12))
+    }
+
+    private fun fxSlider(g: Gfx, f: Fx, label: String, x: Float, y: Float, w: Float, s: SoundState) {
+        val d = f.norm(f.def(s.engine)); val kx = x + 12 + (w - 24) * d
+        g.round(kx - 1.25f, y + 29, 2.5f, 24f, 1.2f, 0xFF5A5A62.toInt())          // where it sits from stock
+        slider(g, "fx:${f.key}", label, x, y, w, f.norm(s.v(f)), "", "", shown(f, s.v(f), s.engine))
+    }
+
+    private fun slider(g: Gfx, id: String, label: String, x: Float, y: Float, w: Float, v: Float, lo: String, hi: String, shown: String? = null) {
         val on = pressed == "sl:$id"
         g.text(label, x, y + 15, Face.SANS_SEMI, 13f, C.DIM, Align.LEFT, 0.16f)
-        g.text(if (hi.isEmpty()) "${(v * 100).roundToInt()}" else if (v < 0.35f) lo else if (v > 0.65f) hi else "BLEND", x + w, y + 16, Face.COND_SEMI, 19f, if (on) C.RED else C.TEXT, Align.RIGHT, if (hi.isEmpty()) 0f else 0.06f)
+        g.text(shown ?: if (hi.isEmpty()) "${(v * 100).roundToInt()}" else if (v < 0.35f) lo else if (v > 0.65f) hi else "BLEND", x + w, y + 16, Face.COND_SEMI, 19f, if (on) C.RED else C.TEXT, Align.RIGHT, if (hi.isEmpty()) 0f else 0.06f)
         val ty = y + 36
         g.round(x, ty, w, 10f, 5f, C.TRACK); val kx = x + 12 + (w - 24) * v.coerceIn(0f, 1f)
         g.round(x, ty, max(10f, kx - x), 10f, 5f, C.RED)
