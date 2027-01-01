@@ -11,8 +11,8 @@ android {
         applicationId = "com.fa5.home"
         minSdk = 26
         targetSdk = 34
-        versionCode = 11
-        versionName = "3.2"
+        versionCode = 12
+        versionName = "3.3"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 

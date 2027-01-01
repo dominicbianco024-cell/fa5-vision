@@ -126,7 +126,7 @@ class SoundFace {
         r = chip(g, "out", r - 12, pad, "OUT", s.out.ifEmpty { "HEAD UNIT" }, C.TEXT)
         val t = if (s.manual) "PEDAL" else s.link
         r = chip(g, "link", r - 10, pad, "", t + if (!s.manual && s.hz > 1) "  ${s.hz.roundToInt()} HZ" else "", if (s.manual) C.AMBER else s.linkColor)
-        if (s.error.isNotEmpty()) g.text(s.error.take(40), W - pad, pad + 61, Face.SANS_SEMI, 11f, C.AMBER, Align.RIGHT, 0.08f)
+        if (s.error.isNotEmpty()) g.text(s.error.take(60), W - pad, pad + 61, Face.SANS_SEMI, 11f, C.AMBER, Align.RIGHT, 0.08f)
     }
 
     private fun chip(g: Gfx, id: String, right: Float, pad: Float, key: String, v: String, col: Int): Float {

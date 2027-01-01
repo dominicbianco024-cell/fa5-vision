@@ -24,7 +24,7 @@ class SoundView(ctx: Context, private val ctl: RedlineCtl) : View(ctx) {
         val now = System.currentTimeMillis(); val dt = if (last == 0L) 0.016f else ((now - last) / 1000f).coerceIn(0.001f, 0.1f); last = now
         val a = ctl.audio; val b = ctl.snd
         ctl.frame(now); ctl.soundFrame(now)
-        st.on = a.running; st.error = a.error; st.engine = b.engine; st.carRpm = b.carRpm; st.simRpm = if (a.running) b.rpm else 0f
+        st.on = a.running; st.error = a.error.ifEmpty { a.note }; st.engine = b.engine; st.carRpm = b.carRpm; st.simRpm = if (a.running) b.rpm else 0f
         st.throttle = b.throttle; st.load = b.load; st.redline = b.car.redline; st.tachMax = b.car.tachMax
         st.link = ctl.ui.linkText; st.linkColor = ctl.ui.linkColor; st.hz = ctl.ui.linkHz; st.out = a.outName
         st.manual = b.manual; st.pedal = b.pedal; st.spool = a.spool

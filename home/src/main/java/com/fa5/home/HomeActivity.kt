@@ -11,6 +11,7 @@ import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
@@ -211,20 +212,41 @@ class HomeActivity : Activity() {
 
     private fun pickOutput() {
         val a = ctl.audio; val outs = a.outputs(); val auto = a.chosen().isEmpty()
-        val items = arrayOf((if (auto) "✓ " else "") + "Automatic (USB adapter if plugged in)") +
+        val items = arrayOf("No sound? Run the sound test", (if (auto) "✓ " else "") + "Automatic (USB if plugged in)") +
             outs.map { (if (!auto && a.isChosen(it)) "✓ " else "") + a.label(it) } + arrayOf("Bluetooth settings…")
         AlertDialog.Builder(this, DLG).setTitle("Play engine sound through").setItems(items) { _, w ->
-            when (w) { 0 -> a.choose(null); items.size - 1 -> open(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)); else -> a.choose(outs[w - 1]) }
+            when (w) { 0 -> soundTest(); 1 -> a.choose(null); items.size - 1 -> open(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)); else -> a.choose(outs[w - 2]) }
         }.show()
     }
 
+    /** Beeps through every route the unit offers, then lets you keep the one you heard. */
+    private fun soundTest() {
+        val a = ctl.audio; val was = a.running; val log = StringBuilder()
+        val d = AlertDialog.Builder(this, DLG).setTitle("Sound test: count the beeps").setMessage("Starting…").setCancelable(false).show()
+        Thread {
+            try { a.test { line -> runOnUiThread { log.append(line).append('\n'); d.setMessage("Test 1 is 1 beep, test 2 is 2 beeps, up to 6.\nRemember which ones come out of your speaker.\n\n$log") } } } catch (_: Throwable) { }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                d.dismiss()
+                val names = Array(a.ways.size) { "${it + 1} beep${if (it > 0) "s" else ""}" } + arrayOf("None of them", "Play it again")
+                AlertDialog.Builder(this, DLG).setTitle("Lowest number of beeps you heard?").setItems(names) { _, w ->
+                    when (w) {
+                        in a.ways.indices -> { a.useWay(w); toast("Saved. Hold GAS"); if (was) Hub.soundOn(this, true) }
+                        a.ways.size -> AlertDialog.Builder(this, DLG).setTitle("Take a photo of this").setMessage("$log\nAndroid volume: ${a.volumeText()}\n${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}").setPositiveButton("OK", null).show()
+                        else -> soundTest()
+                    }
+                }.show()
+            }
+        }.start()
+    }
+
     private fun soundMenu() {
-        val s = ctl.sp; val focus = s.getBoolean("snd.focus", false); val demo = s.getBoolean("demo", false)
+        val s = ctl.sp; val demo = s.getBoolean("demo", false)
         val items = arrayOf(
             if (ctl.snd.realRpm) "Revs: same rpm as my car  (tap to scale)" else "Revs: scaled, my redline = their redline  (tap for same rpm)",
             if (ctl.audio.loud) "Loudness: MAX, for small speakers  (tap for natural)" else "Loudness: natural  (tap for MAX)",
             "Demo drive (no car needed): ${if (demo) "ON" else "off"}",
-            "No sound? Take over the unit's audio: ${if (focus) "ON" else "off"}",
+            "No sound? Run the sound test",
             "My car: ${ctl.brain.car.full}",
             "OBD Wi-Fi name: ${ctl.ssid()}",
             "About the sound",
@@ -234,7 +256,7 @@ class HomeActivity : Activity() {
                 0 -> ctl.setRealRpm(!ctl.snd.realRpm)
                 1 -> ctl.audio.setLoud(!ctl.audio.loud)
                 2 -> { s.edit().putBoolean("demo", !demo).apply(); ctl.restart() }
-                3 -> { s.edit().putBoolean("snd.focus", !focus).apply(); if (ctl.audio.running) { ctl.audio.stop(); ctl.audio.start() } }
+                3 -> soundTest()
                 4, 5 -> gaugeMenu()
                 6 -> AlertDialog.Builder(this, DLG).setTitle("About the sound").setMessage(
                     "Every cylinder is simulated from your live revs, throttle and manifold pressure. Processor use: ${(ctl.audio.cpu * 100).toInt()}% of one core.\n\n" +

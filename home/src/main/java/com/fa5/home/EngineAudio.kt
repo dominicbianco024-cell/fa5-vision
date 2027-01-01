@@ -47,6 +47,25 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
     @Volatile var outName = ""; private set
     @Volatile var running = false; private set
 
+    /** Something the driver should know that isn't fatal: sound going somewhere other than asked. */
+    @Volatile var note = ""; private set
+
+    /**
+     * Head units differ in which sounds they let out of which socket. These are the ways to ask; the sound
+     * test plays each one so the driver can pick the one that reaches the speaker.
+     */
+    class Way(val usage: Int, val stream: Int, val float: Boolean, val fast: Boolean, val prefer: Boolean, val focus: Boolean)
+    val ways = listOf(
+        Way(AudioAttributes.USAGE_MEDIA, AudioManager.STREAM_MUSIC, true, true, true, false),
+        Way(AudioAttributes.USAGE_MEDIA, AudioManager.STREAM_MUSIC, false, false, true, false),
+        Way(AudioAttributes.USAGE_MEDIA, AudioManager.STREAM_MUSIC, false, false, true, true),
+        Way(AudioAttributes.USAGE_MEDIA, AudioManager.STREAM_MUSIC, false, false, false, true),
+        Way(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE, AudioManager.STREAM_MUSIC, false, false, true, true),
+        Way(AudioAttributes.USAGE_ALARM, AudioManager.STREAM_ALARM, false, false, true, true),
+    )
+    @Volatile var way = sp.getInt("snd.way", 0).coerceIn(0, 5); private set
+    fun useWay(i: Int) { way = i; sp.edit().putInt("snd.way", i).apply(); if (running) { stop(); start() } }
+
     private val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var thread: Thread? = null
     private var focus: AudioFocusRequest? = null
@@ -64,7 +83,7 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
         if (running) return
         if (!EngineNative.ok) { error = "SOUND ENGINE DIDN'T LOAD"; return }
         running = true; error = ""
-        if (sp.getBoolean("snd.focus", false)) takeFocus()
+        if (ways[way].focus || sp.getBoolean("snd.focus", false)) takeFocus(ways[way])
         thread = Thread({ loop() }, "engine-audio").apply { start() }
     }
 
@@ -73,16 +92,53 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
         running = false
         try { thread?.join(600) } catch (_: InterruptedException) { }
         thread = null; level = 0f; fired = 0
-        focus?.let { if (Build.VERSION.SDK_INT >= 26) am.abandonAudioFocusRequest(it) }; focus = null
+        dropFocus(); note = ""
     }
 
-    private fun takeFocus() {
-        val r = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-            .setAudioAttributes(attrs()).setOnAudioFocusChangeListener { }.build()
+    private fun takeFocus(w: Way) {
+        val r = AudioFocusRequest.Builder(if (w.focus) AudioManager.AUDIOFOCUS_GAIN else AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(attrs(w)).setOnAudioFocusChangeListener { }.build()
         focus = r; am.requestAudioFocus(r)
     }
 
-    private fun attrs() = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
+    private fun dropFocus() { focus?.let { if (Build.VERSION.SDK_INT >= 26) am.abandonAudioFocusRequest(it) }; focus = null }
+
+    private fun attrs(w: Way) = AudioAttributes.Builder().setUsage(w.usage).setContentType(if (w.usage == AudioAttributes.USAGE_MEDIA) AudioAttributes.CONTENT_TYPE_MUSIC else AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+
+    /** A USB speaker gets its own volume setting in Android, and some units leave it at zero with no way to see it. */
+    private fun raise(w: Way) {
+        try { am.adjustStreamVolume(w.stream, AudioManager.ADJUST_UNMUTE, 0) } catch (_: Exception) { }
+        try { am.setStreamVolume(w.stream, am.getStreamMaxVolume(w.stream), 0) } catch (_: Exception) { }
+    }
+    private fun usb(d: AudioDeviceInfo?) = d != null && (d.type == AudioDeviceInfo.TYPE_USB_DEVICE || d.type == AudioDeviceInfo.TYPE_USB_HEADSET || d.type == AudioDeviceInfo.TYPE_USB_ACCESSORY)
+    fun volumeText(): String = try { "${am.getStreamVolume(AudioManager.STREAM_MUSIC)} of ${am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}" } catch (_: Exception) { "?" }
+
+    /** Plays 1 beep the first way, 2 beeps the second, and so on. Call off the main thread. [say] gets a line per step. */
+    fun test(say: (String) -> Unit) {
+        stop()
+        for ((i, w) in ways.withIndex()) {
+            var t: AudioTrack? = null
+            var line = "Test ${i + 1}: "
+            try {
+                if (w.focus) takeFocus(w)
+                t = open(w); val d = wanted(); if (w.prefer && d != null) t.preferredDevice = d
+                if (usb(d)) raise(w)
+                t.play()
+                val on = RATE * 13 / 100; val off = RATE * 15 / 100; val lead = RATE * 4 / 10; val n = lead + (i + 1) * (on + off) + RATE / 2
+                val f = FloatArray(n * 2)
+                for (b in 0..i) for (k in 0 until on) {
+                    val at = lead + b * (on + off) + k; val env = minOf(1f, k / 240f, (on - k) / 240f)
+                    val v = (Math.sin(2 * Math.PI * 660 * k / RATE) * 0.5 * env).toFloat(); f[at * 2] = v; f[at * 2 + 1] = v
+                }
+                val half = lead * 2
+                if (w.float) { t.write(f, 0, half, AudioTrack.WRITE_BLOCKING); line += where(t); say(line); t.write(f, half, f.size - half, AudioTrack.WRITE_BLOCKING) }
+                else { val p = ShortArray(f.size) { (f[it] * 32767).toInt().toShort() }; t.write(p, 0, half); line += where(t); say(line); t.write(p, half, p.size - half) }
+                Thread.sleep(700)
+            } catch (e: Exception) { say(line + "refused (${e.message ?: e.javaClass.simpleName})"); Thread.sleep(500) }
+            finally { try { t?.stop(); t?.release() } catch (_: Exception) { }; dropFocus() }
+        }
+    }
+    private fun where(t: AudioTrack): String { Thread.sleep(150); return "playing to " + (t.routedDevice?.let { label(it) } ?: "nowhere") }
 
     // ------------------------------------------------------------------ where the sound comes out
 
@@ -105,30 +161,39 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
     fun chosen(): String = sp.getString("snd.out", "") ?: ""
     fun isChosen(d: AudioDeviceInfo) = key(d) == chosen()
 
-    private fun route(t: AudioTrack) {
+    /** Nothing picked: a USB audio device is almost certainly the cable to the speaker. */
+    private fun wanted(): AudioDeviceInfo? {
         val k = chosen()
-        // nothing picked: a USB audio adapter is almost certainly the cable to the speaker
-        val d = if (k.isEmpty()) outputs().firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_DEVICE || it.type == AudioDeviceInfo.TYPE_USB_HEADSET } else outputs().firstOrNull { key(it) == k }
-        if (t.preferredDevice?.id != d?.id) t.preferredDevice = d
-        outName = when (d?.type) {
-            null -> "HEAD UNIT"
-            AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_ACCESSORY -> "USB AUDIO"
-            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "BLUETOOTH"
-            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUS -> "HEAD UNIT"
-            else -> "AUX"
-        }
+        return if (k.isEmpty()) outputs().firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_DEVICE || it.type == AudioDeviceInfo.TYPE_USB_HEADSET } else outputs().firstOrNull { key(it) == k }
+    }
+    private var raisedFor = -1
+    private fun route(t: AudioTrack) {
+        val w = ways[way]; val d = wanted()
+        if (w.prefer && t.preferredDevice?.id != d?.id) t.preferredDevice = d
+        if (usb(d)) { if (raisedFor != d!!.id) { raisedFor = d.id; raise(w) } } else raisedFor = -1
+        // say where the sound really goes, not where it was asked to go
+        val real = t.routedDevice
+        outName = short(real ?: d)
+        note = if (d != null && real != null && real.id != d.id) "HEAD UNIT WON'T SEND SOUND TO ${short(d)}. TAP OUT" else ""
+    }
+    private fun short(d: AudioDeviceInfo?) = when (d?.type) {
+        null -> "HEAD UNIT"
+        AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_ACCESSORY -> "USB AUDIO"
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "BLUETOOTH"
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUS -> "HEAD UNIT"
+        else -> "AUX"
     }
 
     // ------------------------------------------------------------------ audio thread
 
-    private fun open(float: Boolean): AudioTrack {
+    private fun open(w: Way, float: Boolean = w.float): AudioTrack {
         val enc = if (float) AudioFormat.ENCODING_PCM_FLOAT else AudioFormat.ENCODING_PCM_16BIT
         val frame = if (float) 8 else 4
         val min = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_STEREO, enc).coerceAtLeast(FRAMES * 4 * frame)
-        return AudioTrack.Builder().setAudioAttributes(attrs())
+        return AudioTrack.Builder().setAudioAttributes(attrs(w))
             .setAudioFormat(AudioFormat.Builder().setSampleRate(RATE).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).setEncoding(enc).build())
             .setBufferSizeInBytes(min * 2).setTransferMode(AudioTrack.MODE_STREAM)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY).build()
+            .apply { if (w.fast) setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY) }.build()
             .also { if (it.state != AudioTrack.STATE_INITIALIZED) { it.release(); throw IllegalStateException("no audio output") } }
     }
 
@@ -140,12 +205,12 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
             val buf = FloatArray(FRAMES * 2); val pcm = ShortArray(FRAMES * 2); val info = FloatArray(2)
             var busy = 0.0; var n = 0; var fails = 0
             while (running) {                        // one pass per opened output; unplugging a cable lands back here
-                var float = true
-                val t = try { open(true) } catch (_: Exception) { float = false; open(false) }
+                val w = ways[way]; var float = w.float
+                val t = try { open(w) } catch (_: Exception) { float = false; open(w, false) }
                 track = t
                 route(t)
                 // start tight for quick response; grow only if this unit can't keep up
-                var size = FRAMES * 4; var under = 0
+                var size = if (w.fast) FRAMES * 4 else t.bufferCapacityInFrames / 2; var under = 0
                 t.setBufferSizeInFrames(size)
                 t.play()
                 while (running) {
@@ -157,11 +222,11 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
                     EngineNative.fx(h, fx)
                     EngineNative.render(h, buf, FRAMES)
                     busy += ((System.nanoTime() - t0) / BLOCK_NS - busy) * 0.02
-                    val w = if (float) t.write(buf, 0, buf.size, AudioTrack.WRITE_BLOCKING) else {
+                    val sent = if (float) t.write(buf, 0, buf.size, AudioTrack.WRITE_BLOCKING) else {
                         for (i in buf.indices) pcm[i] = (buf[i] * 32767f).toInt().coerceIn(-32768, 32767).toShort()
                         t.write(pcm, 0, pcm.size)
                     }
-                    if (w < 0) { if (++fails > 20) throw IllegalStateException("audio output closed ($w)"); break }
+                    if (sent < 0) { if (++fails > 20) throw IllegalStateException("audio output closed ($sent)"); break }
                     fired = fired or EngineNative.read(h, info); level = info[0]; spool = info[1]
                     if (++n % 64 == 0) {
                         cpu = busy.toFloat()
