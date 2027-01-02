@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 
@@ -71,6 +72,7 @@ double kCarb(double cfm) { return flowConstant(cfm * SCFM, ATM, 1.5 * 3386.38866
 
 /** A lump of gas with pressure, temperature, composition and bulk motion along a pipe. */
 struct Gas {
+    static constexpr double PC = 2.0 / DOF;     // pressure = PC * E / V
     double n = 0, E = 0, V = 1, mom = 0;
     double fuel = 0, inert = 1, o2 = 0;       // mole fractions
     double len = 1;                            // length along the flow
@@ -90,15 +92,23 @@ struct Gas {
         return P() * (std::sqrt(x3 * x3 * x) - 1);
     }
     inline void setV(double nv) { E -= P() * (nv - V); V = nv; if (E < 1e-9) E = 1e-9; }
+    // Divisions cost 20-odd cycles each on the small cores in head units, so everything below shares as few as it can.
+    /** (1 + 0.2 e)^3.5 - 1, the pressure rise of a flow brought to rest, where e is its squared Mach number. */
+    static inline double rise(double e) {
+        const double x = 0.5 * (HCR - 1) * e;
+        if (x < 0.25) return x * (3.5 + x * (4.375 + x * (2.1875 + x * (0.2734375 + x * (-0.02734375 + x * 0.0068359375)))));
+        const double y = 1 + x, y3 = y * y * y; return std::sqrt(y3 * y3 * y) - 1;
+    }
     inline void limitVelocity() {
-        const double m = mass(), v = mom / m, c = c2();
-        if (v * v > c && c > 0) { mom *= std::sqrt(c / (v * v)); E += 0.5 * m * (v * v - c); }
+        const double m = mass(), lim = HCR * PC * E * m;              // mom^2 at the speed of sound
+        if (mom * mom > lim && lim > 0) { const double v = mom / m, c = lim / (m * m); mom *= std::sqrt(c / (v * v)); E += 0.5 * m * (v * v - c); }
     }
     inline void updateVelocity(double dt, double beta) {
-        const double m = mass(), v0 = mom / m;
-        mom -= (dyn(1) - dyn(-1)) * (V / len) * dt * beta;
-        const double v1 = mom / m;
-        E -= 0.5 * m * (v1 * v1 - v0 * v0);
+        if (mom == 0) return;
+        const double m = mass(), q = 1 / (m * E), iM = q * E, m0 = mom * mom;
+        const double push = E * PC / len * rise(m0 * q * (1 / (HCR * PC))) * dt * beta;
+        mom -= mom > 0 ? push : -push;
+        E -= 0.5 * iM * (mom * mom - m0);
         if (E < 1e-9) E = 1e-9;
     }
 };
@@ -106,39 +116,50 @@ struct Gas {
 /** Moves gas from a to b (or back) through an opening. Returns moles moved a -> b. */
 inline double flow(Gas& a, Gas& b, double k, double dt, double areaA, double areaB) {
     if (k <= 0) return 0;
-    const double pa = a.P() + a.dyn(1), pb = b.P() + b.dyn(-1);
-    Gas *src, *dst; double dir, p0, p1, aS, aD;
-    if (pa > pb) { src = &a; dst = &b; dir = 1; p0 = pa; p1 = pb; aS = areaA; aD = areaB; }
-    else { src = &b; dst = &a; dir = -1; p0 = pb; p1 = pa; aS = areaB; aD = areaA; }
-    double f = dt * k * flowRate(p0, p1, src->T());
+    // 1/n, 1/V and 1/E of both sides from a single division
+    constexpr double PC = Gas::PC;
+    const double p1_ = a.n * a.V, p2_ = a.E * b.n, p3_ = b.V * b.E, all = 1 / (p1_ * p2_ * p3_);
+    const double i1 = all * p2_ * p3_, i2 = all * p1_ * p3_, i3 = all * p1_ * p2_;
+    const double iNa = i1 * a.V, iVa = i1 * a.n, iEa = i2 * b.n, iNb = i2 * a.E, iVb = i3 * b.E, iEb = i3 * b.V;
+    constexpr double IM = 1 / MAIR, MC = 1 / (HCR * PC);
+    double pa = a.E * PC * iVa, pb = b.E * PC * iVb;
+    if (a.mom > 0) pa += pa * Gas::rise(a.mom * a.mom * iNa * IM * iEa * MC);
+    if (b.mom < 0) pb += pb * Gas::rise(b.mom * b.mom * iNb * IM * iEb * MC);
+    const bool ab = pa > pb;
+    Gas& src = ab ? a : b; Gas& dst = ab ? b : a;
+    const double dir = ab ? 1 : -1, p0 = ab ? pa : pb, p1 = ab ? pb : pa, aS = ab ? areaA : areaB, aD = ab ? areaB : areaA;
+    const double iNs = ab ? iNa : iNb, iNd = ab ? iNb : iNa, iEs = ab ? iEa : iEb, iRT = src.n * iEs * (1 / PC);      // 1 / (R T)
+    double rate;
+    if (p1 <= CHOKE_LIMIT * p0) rate = p0 * CHOKE_RATE * std::sqrt(iRT);
+    else { const double r = p1 / p0, s = powInvHcr(r); rate = p0 * std::sqrt(std::max((2 * HCR / (HCR - 1)) * s * (s - r), 0.0) * iRT); }
+    double f = dt * k * rate;
     // never move more than it takes to even out the two pressures, so small volumes stay stable
-    const double even = (p0 - p1) / (src->E / src->n * (2 / DOF) * (1 / src->V + 1 / dst->V));
-    f = clampv(f, 0.0, std::min(0.9 * src->n, even));
+    const double per = src.E * iNs * PC * (iVa + iVb);
+    if (f * per > p0 - p1) f = (p0 - p1) / per;
+    f = std::min(f, 0.9 * src.n);
     if (!(f > 0)) return 0;
-    const double frac = f / src->n, mS0 = src->mass(), mD0 = dst->mass();
-    const double ke0 = 0.5 * src->mom * src->mom / mS0 + 0.5 * dst->mom * dst->mom / mD0;
-    const double e = src->E * frac, fv = frac * src->V, fm = frac * mS0;
-    const double nn = dst->n + f;
-    dst->fuel = (dst->fuel * dst->n + f * src->fuel) / nn;
-    dst->inert = (dst->inert * dst->n + f * src->inert) / nn;
-    dst->o2 = (dst->o2 * dst->n + f * src->o2) / nn;
-    dst->E += e; dst->n = nn;
-    src->E -= e; src->n -= f;
-    const double dp = src->mom * frac;
-    src->mom -= dp; dst->mom += dp;
-    const double mS = src->mass(), mD = dst->mass();
-    const double ke1 = 0.5 * src->mom * src->mom / mS + 0.5 * dst->mom * dst->mom / mD;
-    dst->E -= (ke1 - ke0);
-    // the moving slug pushes both volumes along
-    const double cS = std::sqrt(std::max(src->c2(), 0.0)), cD = std::sqrt(std::max(dst->c2(), 0.0));
-    const double vS0 = src->mom / mS, vD0 = dst->mom / mD;
-    dst->mom += clampv(fv / aD / dt, 0.0, cD) * dir * fm;
-    src->mom += clampv(fv / aS / dt, 0.0, cS) * dir * fm;
-    const double vS1 = src->mom / mS, vD1 = dst->mom / mD;
-    src->E -= 0.5 * mS * (vS1 * vS1 - vS0 * vS0);
-    dst->E -= 0.5 * mD * (vD1 * vD1 - vD0 * vD0);
-    if (src->E < 1e-9) src->E = 1e-9;
-    if (dst->E < 1e-9) dst->E = 1e-9;
+    const double frac = f * iNs, ke0 = (src.mom * src.mom * iNs + dst.mom * dst.mom * iNd) * (0.5 * IM);
+    const double e = src.E * frac, fv = frac * src.V, fm = MAIR * f, nn = dst.n + f, ns = src.n - f, j = 1 / (nn * ns), iD = j * ns, iS = j * nn;
+    dst.fuel = (dst.fuel * dst.n + f * src.fuel) * iD;
+    dst.inert = (dst.inert * dst.n + f * src.inert) * iD;
+    dst.o2 = (dst.o2 * dst.n + f * src.o2) * iD;
+    dst.E += e; dst.n = nn;
+    src.E -= e; src.n = ns;
+    const double dp = src.mom * frac;
+    src.mom -= dp; dst.mom += dp;
+    const double iMs = iS * IM, iMd = iD * IM;
+    dst.E -= 0.5 * (src.mom * src.mom * iMs + dst.mom * dst.mom * iMd) - ke0;
+    // the moving slug pushes both volumes along, no faster than sound
+    const double c2S = HCR * PC * src.E * iMs, c2D = HCR * PC * dst.E * iMd, g = fv / (dt * aD * aS);
+    double uD = g * aS, uS = g * aD;
+    if (uD * uD > c2D) uD = std::sqrt(std::max(c2D, 0.0));
+    if (uS * uS > c2S) uS = std::sqrt(std::max(c2S, 0.0));
+    const double mS0 = src.mom * src.mom, mD0 = dst.mom * dst.mom;
+    dst.mom += uD * dir * fm; src.mom += uS * dir * fm;
+    src.E -= 0.5 * iMs * (src.mom * src.mom - mS0);
+    dst.E -= 0.5 * iMd * (dst.mom * dst.mom - mD0);
+    if (src.E < 1e-9) src.E = 1e-9;
+    if (dst.E < 1e-9) dst.E = 1e-9;
     return f * dir;
 }
 
@@ -182,6 +203,17 @@ struct Biquad {
         a1 = 2 * ((A - 1) - (A + 1) * cw) / a0; a2 = ((A + 1) - (A - 1) * cw - sA) / a0;
     }
     inline double f(double x) { const double y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y; }
+};
+
+/** The same filter on two channels at once. */
+typedef double Two __attribute__((vector_size(16)));
+struct Biquad2 {
+    Two z1{}, z2{};
+    inline void run(const Biquad& c, Two* x, int n) {
+        const Two b0{c.b0, c.b0}, b1{c.b1, c.b1}, b2{c.b2, c.b2}, a1{c.a1, c.a1}, a2{c.a2, c.a2}; Two u = z1, v = z2;
+        for (int i = 0; i < n; ++i) { const Two q = x[i], y = b0 * q + u; u = b1 * q - a1 * y + v; v = b2 * q - a2 * y; x[i] = y; }
+        z1 = u; z2 = v;
+    }
 };
 
 // ------------------------------------------------------------------------------- convolution
@@ -258,8 +290,9 @@ struct Convolver {                             // uniform partitioned overlap-sa
         float yr[Fft::N] = {}, yi[Fft::N] = {};
         for (int p = 0; p < P; ++p) {
             int q = pos - p; if (q < 0) q += P;
-            const float *ar = &xr[q * N], *ai = &xi[q * N], *hr = &ir->re[p * N], *hi = &ir->im[p * N];
-            for (int i = 0; i <= N / 2; ++i) { yr[i] += ar[i] * hr[i] - ai[i] * hi[i]; yi[i] += ar[i] * hi[i] + ai[i] * hr[i]; }
+            const float *__restrict ar = &xr[q * N], *__restrict ai = &xi[q * N], *__restrict hr = &ir->re[p * N], *__restrict hi = &ir->im[p * N]; float *__restrict zr = yr, *__restrict zi = yi;
+            for (int i = 0; i < N / 2; ++i) { zr[i] += ar[i] * hr[i] - ai[i] * hi[i]; zi[i] += ar[i] * hi[i] + ai[i] * hr[i]; }
+            { const int i = N / 2; zr[i] += ar[i] * hr[i] - ai[i] * hi[i]; zi[i] += ar[i] * hi[i] + ai[i] * hr[i]; }
         }
         for (int i = 1; i < N / 2; ++i) { yr[N - i] = yr[i]; yi[N - i] = -yi[i]; }
         fft.run(yr, yi, true);
@@ -289,11 +322,17 @@ struct Line {
     static constexpr int N = 2048;
     float b[N] = {}; int w = 0;
     inline void push(double v) { b[w & (N - 1)] = (float)v; ++w; }
+    /** Position shared by lines that were pushed in step. */
+    struct Spot { int i; float f; };
+    inline Spot spot(double d) const { d = clampv(d, 1.0, (double)N - 3); const int q = (int)d; return {w - q - 1, (float)(1 - (d - q))}; }
+    inline double at(Spot p) const { return b[p.i & (N - 1)] * (1 - p.f) + b[(p.i + 1) & (N - 1)] * p.f; }
     inline double at(double d) const {
         d = clampv(d, 1.0, (double)N - 3); const int q = (int)d; const double f = 1 - (d - q); const int i = w - q - 1;
         return b[i & (N - 1)] * (1 - f) + b[(i + 1) & (N - 1)] * f;
     }
 };
+
+struct Row { double vol; float tor, in, ex, in2, ex2, pad; };
 
 struct CylState {
     Gas run, cyl;
@@ -302,7 +341,7 @@ struct CylState {
     double tx = 0, ty = 0, lastV = 0, speed = 0, eff = 1, gf = 0, go = 0;
     double prevInK = 0, prevExK = 0;
     double ind = 0;
-    double U = 0, U1 = 0;                      // volume flow out of the port, m3/s
+    double U = 0, Up = 0, Un = 0, U1 = 0;                      // volume flow out of the port, m3/s
     double portP = ATM;
     Line fwd, bwd; double len = 0;             // header tube: toward / from the collector
     double att = 1, trim = 1;
@@ -315,20 +354,25 @@ struct ExState {
     Butter4 nlp;
     Biquad hiss;
     Convolver conv;
-    Biquad eq[kEq], ord[3], gritLp;
+    Biquad gritLp;
     float in[kBlock], dry[kBlock], res[kBlock];
-    struct Pop { double t = 0, wait = 0, len = 0, amp = 0, decay = 0, lpK = 1, lp = 0, boom = 0, hz = 80; } pops[12];
+    struct Pop {
+        double t = 0, wait = 0, len = 0, amp = 0, decay = 0, lpK = 1, lp = 0, boom = 0, hz = 80;
+        // running versions of the sines and decays, so a pop costs a handful of multiplications per sample
+        double pc = 1, ps = 0, dpc = 1, dps = 0, bc = 1, bs = 0, dbc = 1, dbs = 0, en = 1, ken = 1, et = -0.35, ket = 1, eb = 1, keb = 1;
+        void arm(double dt) { const double a = PI * dt / len, b = 2 * PI * hz * dt; dpc = std::cos(a); dps = std::sin(a); dbc = std::cos(b); dbs = std::sin(b); ken = std::exp(-dt / decay); ket = std::exp(-dt / (len * 2)); keb = std::exp(-dt / 0.030); }
+    } pops[12];
 };
 
 /** Stereo limiter that sees peaks coming, so it turns down smoothly instead of clipping. */
 struct Limiter {
     static constexpr int N = 72;                // 1.5 ms of warning
-    float l[N] = {}, r[N] = {}; double need[N], box[N], sum = N, rel = 1; int at = 0;
+    float l[N] = {}, r[N] = {}, need[N]; double box[N], sum = N, rel = 1; int at = 0;
     Limiter() { for (int i = 0; i < N; ++i) need[i] = box[i] = 1; }
     void run(double& L, double& R, double top) {
         const double pk = std::max(std::fabs(L), std::fabs(R)), want = pk > top ? top / pk : 1.0;
         rel = want < rel ? want : rel + (want - rel) * 0.00042;      // lets go over about 50 ms
-        need[at] = rel; double m = 1; for (double v : need) m = std::min(m, v);
+        need[at] = (float)rel; float m = 1; for (int i = 0; i < N; ++i) m = need[i] < m ? need[i] : m;
         sum += m - box[at]; box[at] = m;
         const float oL = l[at], oR = r[at]; l[at] = (float)L; r[at] = (float)R; at = (at + 1) % N;
         const double g = std::min(1.0, sum / N); L = oL * g; R = oR * g;
@@ -341,6 +385,7 @@ struct Limiter {
 struct Synth::Impl {
     Synth* s;
     double eqNow[kEq] = {};
+    Biquad2 eq2[kEq], ord2[3], pEq2[kEq];
     std::atomic<int> want{0};
     int cur = -1;
     const Spec* sp = nullptr;
@@ -349,18 +394,21 @@ struct Synth::Impl {
     int nEx = 1;
     double area = 0, runA = 0, kRunner = 0;
     double yP = 0, yM = 0, yC = 0;              // pipe areas: primary, mid, chamber
-    std::vector<double> volT, inT, exT, inT2, exT2, torT;
+    std::vector<double> volT, inT, exT, inT2, exT2, torT; std::vector<Row> rows;
+    double cHot = 600, cPipe = 550, iHot = 80, Zp = 1, lpK = 1, loss = 0.3, adv = 20, indHeld = 0, rnNow = 0;
     double vt = 0;                              // VTEC blend
     double theta = 0;                           // crank angle, deg in 0..720
     double drA = 0, drB = 0;
     double rpmS = 0, dRpm = 0, thrS = 0, loadS = 0, popS = 0, mixS = 0.7, indS = 0.6, volS = 0;
     double spool = 0, bovAmp = 0, bovT = 0, peakLoad = 0, liftT = 9, lastThr = 0;
-    double limT = 0, torqueAvg = 0, Tex = 800;
+    bool full = true;                           // gas at every sample; every other one only when the processor can't keep up
+    double opening = 0.06, lev = 1, tqNow = 0, limT = 0, torqueAvg = 0, Tex = 800;
     double brapQ[2] = {0.6, 0.6};
     Rng rng;
     // burble, pops and bangs run through an exhaust of their own, so no other slider touches them
     ExState px[2]; double popHold = 0; Biquad pCab[4], pBoost, pHp[2], pAir[2];
     Limiter lim; Biquad subCut[2][2]; double loudS = 0;
+    Biquad popEq[kEq];
     Biquad uBass[2], uGrowl[2], uRasp[2], uInt;
     Biquad inB1, inB2, inHp, bovB, turbB, mech1, mech2, cabL[2], cabR[2], outHp[2], tone[2], airLp[2], cabBoost;
     double phT1 = 0, phT2 = 0, phB = 0, phG = 0, phF = 0, phS = 0, squeeze = 0, starter = 0, wob = 0, mechEnv = 0;
@@ -396,6 +444,8 @@ struct Synth::Impl {
             exT2[i] = e.vtec ? e.headFlow * portK(EX_FLOW, lift(e.cam2, false)) : exT[i];
         }
         for (int i = 0; i <= TAB; ++i) { const int a = std::max(0, i - 1), b = std::min(TAB, i + 1); torT[i] = (volT[b] - volT[a]) / ((b - a) * 720.0 / TAB * PI / 180); }
+        rows.resize(TAB + 2); for (int i = 0; i <= TAB + 1; ++i) { const int k = i > TAB ? 1 : i; rows[i] = {volT[k], (float)torT[k], (float)inT[k], (float)exT[k], (float)inT2[k], (float)exT2[k], 0}; }
+        indHeld = 0;
 
         auto circ = [](double mm) { return PI * mm * mm / 4 * 1e-6; };
         runA = circ(e.inRunD); yP = circ(e.primD); yM = circ(e.midD); yC = yM * std::max(1.0, e.muff);
@@ -419,9 +469,11 @@ struct Synth::Impl {
         for (int i = 0; i < 2; ++i) {
             px[i] = ExState(); px[i].nlp.set(3200, kRate); px[i].hiss.high(250, 0.7, kRate); px[i].conv.set(makeRing(POP_SPEC * 2 + i + 1, q.ring));
             pAir[i].low(q.air, 0.6, kRate); pHp[i].high(28, 0.7, kRate); pCab[i * 2].low(1500, 0.6, kRate); pCab[i * 2 + 1].low(1500, 0.6, kRate);
-            for (int b = 0; b < kEq; ++b) px[i].eq[b].peak(EQ_HZ[b], 2.1, q.eqL[b], kRate);
         }
         for (auto& c : subCut) { c[0].high(42, 0.54, kRate); c[1].high(42, 1.31, kRate); }
+        for (int b = 0; b < kEq; ++b) { popEq[b].peak(EQ_HZ[b], 2.1, q.eqL[b], kRate); pEq2[b] = Biquad2(); eq2[b] = Biquad2(); }
+        for (auto& o : ord2) o = Biquad2();
+        for (auto& x : ex) x.gritLp.low(170, 0.6, kRate);
         pBoost.band(95, 0.9, kRate); popHold = 0;
         inB1.band(e.airbox, e.airboxQ, kRate); inB2.band(343.0 / (4 * (e.inRunLen + 0.1)), 2.0, kRate); inHp.high(60, 0.7, kRate);
         bovB.band(e.fx ? 2300 : 3200, e.fx ? 0.7 : 0.8, kRate); turbB.band(5200, 1.2, kRate);
@@ -482,46 +534,40 @@ struct Synth::Impl {
         c.lastV = V;
     }
 
-    /** One audio sample: cylinders, then every pipe. Returns induction flow; radiated sound goes to rad[]. */
-    double step(double dt, int sub, double* rad) {
+    /** Everything that happens inside the cylinders and intake runners during dt. */
+    void gasStep(double dt, int sub, double rpmT, bool spark, bool cut, double over) {
         const Spec& e = *sp;
-        const double rpmT = std::max(0.0, rpmS);
-        const bool spark = s->ignition.load(std::memory_order_relaxed) > 0;
-        const double over = clampv((0.06 - thrS) / 0.05, 0.0, 1.0) * clampv((rpmT - e.idle * 1.45) / (e.idle * 0.5), 0.0, 1.0);
-
-        // limiter: the spark drops out in bursts
-        if (rpmT >= e.limiter * 0.992 && limT <= -0.055) limT = 0.06;
-        limT -= dt; const bool cut = limT > 0;
-
-        // ---- crank: follows the car, with the small unevenness each firing stroke really causes
-        double tq = 0;
-        for (auto& c : cy) { double ph = theta - c.phase0; if (ph < 0) ph += 720; tq += (c.cyl.P() - ATM) * tab(torT, ph); }
-        torqueAvg += (tq - torqueAvg) * std::min(1.0, dt * std::max(4.0, rpmT / 60));
+        // crank: follows the car, with the small unevenness each firing stroke really causes
+        torqueAvg += (tqNow - torqueAvg) * std::min(1.0, dt * std::max(4.0, rpmT / 60));
         const double J = 0.16 + 0.03 * cy.size() / 4;
-        dRpm += (tq - torqueAvg) / J * dt * (30 / PI) * 0.8;
+        dRpm += (tqNow - torqueAvg) / J * dt * (30 / PI) * 0.8;
         dRpm *= 1 - std::min(0.5, dt * 14);
         dRpm = clampv(dRpm, -0.06 * rpmT - 5, 0.06 * rpmT + 5);
-        drA += (rng.bi() - drA) * 0.0016; drB += (drA - drB) * 0.004;     // slow, uneven breathing of the crank speed, about 10 Hz
+        if (full) { drA += (rng.bi() - drA) * 0.0016; drB += (drA - drB) * 0.004; } else { drA += (rng.bi() - drA) * 0.00226; drB += (drA - drB) * 0.008; }     // slow, uneven breathing of the crank speed, about 10 Hz
         const double rn = std::max(0.0, (rpmT + dRpm) * (1 + e.drift * 2 * fxv(Synth::ROUGH) * clampv(drB * 95, -3.0, 3.0))), h = dt / sub, dTh = rn * 6.0 * h;
-        const double adv = e.advLow + (e.advHigh - e.advLow) * clampv(rpmT / (e.redline * 0.55), 0.0, 1.0), at = 720 - adv;
-
-        const double cHot = 20.05 * std::sqrt(Tex), cPipe = 20.05 * std::sqrt(Tex * 0.82), rho = ATM * MAIR / (R * Tex);
-        const double Zp = rho * cHot / yP;
-        double indFlow = 0;
+        rnNow = rn; if ((tick & 15) == 1) adv = e.advLow + (e.advHigh - e.advLow) * clampv(rpmT / (e.redline * 0.55), 0.0, 1.0);
+        const double at = 720 - adv, wall = PI * e.bore * 1e-3 / area, iDt = 1 / dt, toU = R * Tex / ATM * iDt;
+        cHot = 20.05 * std::sqrt(Tex); cPipe = cHot * 0.905538513813741668; iHot = kRate / cHot;   // sqrt(0.82)
+        Zp = ATM * MAIR / (R * Tex) * cHot / yP;
+        double indFlow = 0, tq = 0;
         Gas pl; pl.n = 1e3; pl.V = pl.n * R * 310 / Pm; pl.E = 310 * 0.5 * DOF * pl.n * R; pl.len = 1;
         pl.fuel = over > 0.9 ? 0.0 : 1.0 / 41; pl.o2 = (1 - pl.fuel) * 0.25; pl.inert = (1 - pl.fuel) * 0.75;
         Gas port; port.n = 1e3; port.len = 1;
 
-        for (auto& c : cy) c.U = 0;
-        ++tick;
+        for (auto& c : cy) { c.Up = c.U; c.U = 0; }
         for (int k = 0; k < sub; ++k) {
             theta += dTh; if (theta >= 720) theta -= 720;
             for (size_t i = 0; i < cy.size(); ++i) {
                 CylState& c = cy[i];
                 double ph = theta - c.phase0; if (ph < 0) ph += 720;
-                c.cyl.setV(tab(volT, ph));
-                const double hgt = c.cyl.V / area;      // heat into the walls
-                c.cyl.E += (363.15 - c.cyl.T()) * (hgt * PI * e.bore * 1e-3 + 2 * area) * 100 * h;
+                const double tx = ph * (TAB / 720.0); const int ti = (int)tx; const double tf = tx - ti; const Row &r0 = rows[ti], &r1 = rows[ti + 1];
+                const double V = r0.vol + (r1.vol - r0.vol) * tf;
+                // pressure work and heat into the walls, from one division
+                const double j = 1 / (c.cyl.V * c.cyl.n), P0 = c.cyl.E * Gas::PC * j * c.cyl.n;
+                c.cyl.E = std::max(1e-9, c.cyl.E - P0 * (V - c.cyl.V));
+                c.cyl.E += (363.15 - c.cyl.E * (Gas::PC / R) * j * c.cyl.V) * (V * wall + 2 * area) * 100 * h;
+                c.cyl.V = V;
+                if (k == 0) tq += (P0 - ATM) * (r0.tor + (r1.tor - r0.tor) * tf);
                 if (c.lastPhase < at && ph >= at && !c.lit && spark) {
                     if (cut) popHeat = std::min(1.0, popHeat + 0.02);
                     else if (over > 0 && rng.uni() < over * (1 - 0.16 * e.pops * (0.4 + popS))) popHeat = std::min(1.0, popHeat + 0.004);
@@ -529,10 +575,9 @@ struct Synth::Impl {
                 }
                 c.lastPhase = ph > 719.99 ? 0 : ph;
 
-                double kI = tab(inT, ph), kE = tab(exT, ph);
-                if (vt > 0) { kI += (tab(inT2, ph) - kI) * vt; kE += (tab(exT2, ph) - kE) * vt; }
-                const bool runs = kI > 0 || ((tick + i) & 1);       // runner gas moves slowly while its valve is shut: half rate
-                if (runs) {
+                double kI = r0.in + (r1.in - r0.in) * tf, kE = r0.ex + (r1.ex - r0.ex) * tf;
+                if (vt > 0) { kI += (r0.in2 + (r1.in2 - r0.in2) * tf - kI) * vt; kE += (r0.ex2 + (r1.ex2 - r0.ex2) * tf - kE) * vt; }
+                if (kI > 0 || (((full ? tick : tick >> 1) + i) & 1)) {       // runner gas moves slowly while its valve is shut: half rate
                     const double hr = kI > 0 ? h : 2 * h;
                     Gas src = pl;                        // the plenum sits at the measured manifold pressure
                     c.ind = flow(src, c.run, kRunner, hr, 1.0, runA) / hr;
@@ -545,11 +590,11 @@ struct Synth::Impl {
                     if (std::fabs(f) > 1e-9) c.lit = false;
                 }
                 if (kE > 0) {                            // blowdown against whatever wave is sitting at the port
-                    port.V = port.n * R * 750 / c.portP; port.E = 750 * 0.5 * DOF * port.n * R; port.mom = 0;
+                    port.n = 1e3; port.V = port.n * R * 750 / c.portP; port.E = 750 * 0.5 * DOF * port.n * R; port.mom = 0;
                     port.fuel = 0; port.o2 = 0; port.inert = 1;
                     const double Tc = c.cyl.T(), f = flow(c.cyl, port, kE, h, area, yP);
                     c.cyl.limitVelocity();
-                    c.U += f * R * Tex / ATM / dt;       // volume flow in the pipe
+                    c.U += f * toU;                      // volume flow in the pipe
                     if (f > 0) Tex += (clampv(Tc * 0.72, 420.0, 1250.0) - Tex) * std::min(0.2, f * 4.0);
                 }
                 if (kI > 0 || kE > 0) c.cyl.updateVelocity(h, 0.5); else c.cyl.mom = 0;
@@ -560,21 +605,39 @@ struct Synth::Impl {
                 }
             }
         }
+        tqNow = tq; indHeld = indFlow * iDt;
+    }
+
+    /** One audio sample: cylinders, then every pipe. Returns induction flow; radiated sound goes to rad[]. */
+    double step(double dt, int sub, double* rad) {
+        const Spec& e = *sp;
+        const double rpmT = std::max(0.0, rpmS);
+        const bool spark = s->ignition.load(std::memory_order_relaxed) > 0;
+        const double over = clampv((0.06 - thrS) / 0.05, 0.0, 1.0) * clampv((rpmT - e.idle * 1.45) / (e.idle * 0.5), 0.0, 1.0);
+
+        // limiter: the spark drops out in bursts
+        if (rpmT >= e.limiter * 0.992 && limT <= -0.055) limT = 0.06;
+        limT -= dt; const bool cut = limT > 0;
+
+        ++tick;
+        if ((tick & 1) && full == (s->fluidSteps.load() == 0 && e.redline < 12000)) { full = !full; for (auto& c : cy) c.Up = c.U; }
+        if (full) { gasStep(dt, sub, rpmT, spark, cut, over); for (auto& c : cy) c.Un = c.U; }
+        else { if (tick & 1) gasStep(dt * 2, sub, rpmT, spark, cut, over); for (auto& c : cy) c.Un = (tick & 1) ? 0.5 * (c.Up + c.U) : c.U; }
+        const double indFlow = indHeld * dt, rn = rnNow;
 
         // ---- headers: each port launches a wave, the collector scatters what arrives
         double sumP[2] = {0, 0}; int cnt[2] = {0, 0};
         // quiet running leaves the exhaust valves shut and the pulses soft; load and revs open it up
-        const double lpK = 1 - std::exp(-2 * PI * (e.softLp + (e.pulseLp - e.softLp) * flap) * dt);
-        const double loss = e.muffLoss + (0.7 - e.muffLoss) * (1 - flap) * e.valved;
+        if ((tick & 15) == 1) { lpK = 1 - std::exp(-2 * PI * (e.softLp + (e.pulseLp - e.softLp) * flap) * dt); loss = e.muffLoss + (0.7 - e.muffLoss) * (1 - flap) * e.valved; }
         for (size_t i = 0; i < cy.size(); ++i) {
             CylState& c = cy[i];
-            const double d = c.len / cHot * kRate, back = c.bwd.at(d) * 0.88;
-            c.U1 += (c.U - c.U1) * 0.6;
+            const double d = c.len * iHot; const Line::Spot p = c.bwd.spot(d); const double back = c.bwd.at(p) * 0.88;
+            c.U1 += (c.Un - c.U1) * 0.6;
             const double out = back * 0.92 + Zp * c.U1;
             c.portP = ATM + clampv(back + out, -0.55 * ATM, 3.0 * ATM);
             // a tall wave travels faster than a small one, so its front steepens on the way
-            const double v0 = c.fwd.at(d);
-            const double sh = d * e.steep * 0.857 * clampv(v0 / ATM, -0.3, 0.9);
+            const double v0 = c.fwd.at(p);
+            const double sh = d * e.steep * 0.857 * clampv(v0 * (1 / ATM), -0.3, 0.9);
             c.trim = c.fwd.at(std::max(1.0, d - sh));
             c.fwd.push(out);
             const int b = sp->cyl[i].exh; sumP[b] += c.trim; ++cnt[b];
@@ -637,10 +700,13 @@ struct Synth::Impl {
             for (auto& q : x.pops) if (q.amp > 0) {      // fuel lighting off in the pipe
                 if (q.wait > 0) { q.wait -= dt; continue; }
                 q.t += dt;
-                const double p = q.t < q.len ? std::sin(PI * q.t / q.len) : -0.35 * std::exp(-(q.t - q.len) / (q.len * 2));
-                const double raw = p + rng.bi() * std::exp(-q.t / q.decay) * 0.55;
+                double c = q.pc * q.dpc - q.ps * q.dps; q.ps = q.ps * q.dpc + q.pc * q.dps; q.pc = c;
+                c = q.bc * q.dbc - q.bs * q.dbs; q.bs = q.bs * q.dbc + q.bc * q.dbs; q.bc = c;
+                q.en *= q.ken; q.eb *= q.keb;
+                double p = q.ps; if (q.t >= q.len) { p = q.et; q.et *= q.ket; }
+                const double raw = p + rng.bi() * q.en * 0.55;
                 q.lp += (raw - q.lp) * q.lpK;
-                pop += q.amp * (q.lp + q.boom * std::sin(2 * PI * q.hz * q.t) * std::exp(-q.t / 0.030));
+                pop += q.amp * (q.lp + q.boom * q.bs * q.eb);
                 if (q.t > q.len * 8 + q.decay * 6 + (q.boom > 0.15 ? 0.12 : 0.02)) q.amp = 0;
             }
             x.lpP += (ret - x.lpP) * lpK; x.lpP2 += (x.lpP - x.lpP2) * lpK;
@@ -676,7 +742,7 @@ struct Synth::Impl {
         ExState::Pop* q = &x.pops[0];
         for (auto& c : x.pops) { if (c.amp <= 0) { q = &c; break; } if (c.t > q->t) q = &c; }
         *q = ExState::Pop(); q->wait = wait; q->len = len; q->amp = ATM * amp; q->decay = decay;
-        q->lpK = 1 - std::exp(-2 * PI * fc / kRate); q->boom = boom; q->hz = 62 + 50 * rng.uni();
+        q->lpK = 1 - std::exp(-2 * PI * fc / kRate); q->boom = boom; q->hz = 62 + 50 * rng.uni(); q->arm(1.0 / kRate);
     }
     /** A crackle: fuel rarely burns in one go, so it stutters. */
     void firePop(double strength) {
@@ -758,7 +824,7 @@ struct Synth::Impl {
 
         const double rT = s->rpm.load(), tT = clampv<double>(s->throttle.load(), 0, 1), lT = clampv<double>(s->load.load(), 0, 1);
         float indSig[kBlock];
-        const int sub = s->fluidSteps;
+        const int sub = std::max(1, s->fluidSteps.load());
         popS = fxv(Synth::POPS);
         popHold -= kBlock * dtA; const bool popsOn = popHold > 0;
         for (int i = 0; i < kBlock; ++i) {
@@ -788,9 +854,11 @@ struct Synth::Impl {
                 x.in[i] = (float)airLp[k].f(v); calP += (v * v - calP) * 0.0001;
             }
         }
-        if (popsOn) for (int k = 0; k < 2; ++k) {
-            const Spec& q = specs()[POP_SPEC]; ExState& x = px[k]; x.conv.process(x.in, x.res);
-            for (int i = 0; i < kBlock; ++i) { double v = x.in[i] * (1 - q.wet) + x.res[i] * q.wet; for (int b = 0; b < kEq; ++b) v = x.eq[b].f(v); x.res[i] = (float)v; }
+        if (popsOn) {
+            const Spec& q = specs()[POP_SPEC]; Two tw[kBlock];
+            for (int k = 0; k < 2; ++k) { px[k].conv.process(px[k].in, px[k].res); for (int i = 0; i < kBlock; ++i) tw[i][k] = px[k].in[i] * (1 - q.wet) + px[k].res[i] * q.wet; }
+            for (int b = 0; b < kEq; ++b) pEq2[b].run(popEq[b], tw, kBlock);
+            for (int k = 0; k < 2; ++k) for (int i = 0; i < kBlock; ++i) px[k].res[i] = (float)tw[i][k];
         }
         const int nX = e.fx ? 0 : nEx;
         for (int k = 0; k < nX; ++k) {
@@ -800,19 +868,19 @@ struct Synth::Impl {
         // balance of the firing note itself: follows the revs, so it works at every rpm
         const double move = clampv((rpmS / e.redline - 0.16) / 0.30, 0.0, 1.0), f1 = clampv(rpmS / 120.0 * cy.size(), 20.0, 6000.0);
         const double oDb[3] = {e.ordH * move, e.ord1 * move, e.ord2 * move}, oMul[3] = {0.5, 1, 2}, oQ[3] = {1.2, 2.2, 2.6};
-        for (int k = 0; k < nX; ++k) {
-            ExState& x = ex[k];
-            for (int o = 0; o < 3; ++o) { x.ord[o].peak(f1 * oMul[o], oQ[o], oDb[o], kRate); for (int i = 0; i < kBlock; ++i) x.res[i] = (float)x.ord[o].f(x.res[i]); }
-            const double gr = (e.grit * 2 * fxv(Synth::ROUGH) + 0.35 * std::max(0.0, fxv(Synth::ROUGH) - 0.5)) * (0.25 + 0.75 * move);
-            x.gritLp.low(170, 0.6, kRate);
-            for (int i = 0; i < kBlock; ++i) x.res[i] *= (float)std::max(0.0, 1 + gr * 13.0 * x.gritLp.f(rng.bi()));
-        }
-        // the car's own tone, blending from quiet running to on the gas
-        for (int b = 0; b < kEq; ++b) {
-            const double db = e.eqQ[b] + (e.eqL[b] - e.eqQ[b]) * clampv(flap * 1.15, 0.0, 1.0) + e.eqH[b] * clampv((rpmS / e.redline - 0.32) / 0.34, 0.0, 1.0) * clampv(flap * 1.4 - 0.4, 0.0, 1.0);
-            if (std::fabs(db) < 0.05 && std::fabs(eqNow[b]) < 0.05) continue;
-            eqNow[b] = db;
-            for (int k = 0; k < nX; ++k) { ex[k].eq[b].peak(EQ_HZ[b], 2.1, db, kRate); for (int i = 0; i < kBlock; ++i) ex[k].res[i] = (float)ex[k].eq[b].f(ex[k].res[i]); }
+        if (nX) {
+            Two tw[kBlock]; for (int i = 0; i < kBlock; ++i) tw[i] = Two{ex[0].res[i], nX > 1 ? ex[1].res[i] : 0.0};
+            Biquad q;
+            for (int o = 0; o < 3; ++o) { q.peak(f1 * oMul[o], oQ[o], oDb[o], kRate); ord2[o].run(q, tw, kBlock); }
+            const double gr = 13.0 * (e.grit * 2 * fxv(Synth::ROUGH) + 0.35 * std::max(0.0, fxv(Synth::ROUGH) - 0.5)) * (0.25 + 0.75 * move);
+            for (int i = 0; i < kBlock; ++i) tw[i] *= Two{std::max(0.0, 1 + gr * ex[0].gritLp.f(rng.bi())), nX > 1 ? std::max(0.0, 1 + gr * ex[1].gritLp.f(rng.bi())) : 1.0};
+            // the car's own tone, blending from quiet running to on the gas
+            for (int b = 0; b < kEq; ++b) {
+                const double db = e.eqQ[b] + (e.eqL[b] - e.eqQ[b]) * clampv(flap * 1.15, 0.0, 1.0) + e.eqH[b] * clampv((rpmS / e.redline - 0.32) / 0.34, 0.0, 1.0) * clampv(flap * 1.4 - 0.4, 0.0, 1.0);
+                if (std::fabs(db) < 0.05 && std::fabs(eqNow[b]) < 0.05) continue;
+                eqNow[b] = db; q.peak(EQ_HZ[b], 2.1, db, kRate); eq2[b].run(q, tw, kBlock);
+            }
+            for (int i = 0; i < kBlock; ++i) { ex[0].res[i] = (float)tw[i][0]; if (nX > 1) ex[1].res[i] = (float)tw[i][1]; }
         }
 
         // ------------------------------------------------------------------ slow logic, once per block (5 ms)
@@ -860,7 +928,7 @@ struct Synth::Impl {
             if (!e.fx) { L = uRasp[0].f(uGrowl[0].f(uBass[0].f(L))); Rr = uRasp[1].f(uGrowl[1].f(uBass[1].f(Rr))); }
             // induction: throttle open = loud, breathing through the airbox resonance
             const double q = inHp.f(indSig[i]);
-            const double opening = 0.06 + 0.94 * std::pow(thrS, 1.4);
+            if ((i & 15) == 0) opening = 0.06 + 0.94 * std::pow(thrS, 1.4);
             double ind = (inB1.f(q) * 1.6 + inB2.f(q) * 0.9 + q * 0.12) * (1 + 0.5 * rng.bi()) * opening * e.intake * (1 + 0.9 * vt) * indRef;
             ind = uInt.f(ind);
             // mechanical: valve seats, chains
@@ -873,7 +941,7 @@ struct Synth::Impl {
                 const double hz = (e.fx ? (1300 + 5900 * std::pow(spool, 0.9)) * wHz : (1800 + 9200 * std::pow(spool, 0.8)) * wHz / 1.005) * (1 + 0.02 * wob * 20);
                 phT1 += hz * dtA; phT1 -= std::floor(phT1); phT2 += hz * 1.503 * dtA; phT2 -= std::floor(phT2);
                 const double a = spool * spool * (0.3 + 0.7 * loadS);
-                x += (std::sin(2 * PI * phT1) * 0.5 + std::sin(2 * PI * phT2) * 0.18 + turbB.f(rng.bi()) * (e.fx ? 0.8 : 1.1)) * a * turbRef * (e.turbo == 3 ? 0.45 : 1.0) * gWh;
+                if (a * gWh > 1e-4) x += (std::sin(2 * PI * phT1) * 0.5 + std::sin(2 * PI * phT2) * 0.18 + turbB.f(rng.bi()) * (e.fx ? 0.8 : 1.1)) * a * turbRef * (e.turbo == 3 ? 0.45 : 1.0) * gWh;
                 if (bovAmp > 0.001) {
                     bovT += dtA; double g = bovAmp * std::exp(-bovT / (e.fx ? (bovType == 2 ? 0.34 : 0.26) : bovType == 2 ? 0.30 : 0.22)) * std::min(1.0, bovT / (e.fx ? 0.016 : 0.006));
                     if (bovType == 2) { const double fz = 26 * std::exp(-bovT * 1.6) + 8; phF += fz * dtA; const double m = 0.5 + 0.5 * std::cos(2 * PI * phF); g *= e.fx ? 0.10 + 1.25 * std::pow(m, 1.5) : 0.12 + 1.1 * m * m; }
@@ -909,7 +977,8 @@ struct Synth::Impl {
             // so turning one sound up or down never drags the others with it
             const double pk = std::max(std::fabs(L + ig + mg + sg), std::fabs(Rr + ig + mg + sg));
             env += (pk - env) * (pk > env ? 0.004 : 0.00008);
-            const double g = e.fx ? 1.5 : std::pow(std::max(env, 0.006) / 0.5, -0.45);   // effects keep their full punch
+            if ((i & 3) == 0) lev = e.fx ? 1.5 : std::pow(std::max(env, 0.006) / 0.5, -0.45);
+            const double g = lev;   // effects keep their full punch
             const double rest = ig * gI + mg * gV + sg * gSt + xg;
             L = tone[0].f(outHp[0].f(L * gE + rest)) * g; Rr = tone[1].f(outHp[1].f(Rr * gE + rest)) * g;
             if (popsOn) {
@@ -919,7 +988,7 @@ struct Synth::Impl {
                 Rr += 1.5 * pHp[1].f(pR * (0.25 + 0.75 * far) + (qR * 0.55 + ql * 0.5) * near);
             }
             if (fadeDir) { fade = clampv(fade + fadeDir * dtA / (fadeDir < 0 ? 0.06 : 0.18), 0.0, 1.0); if (fadeDir > 0 && fade >= 1) fadeDir = 0; }
-            auto sat = [](double v) { return v / std::pow(1 + std::pow(std::fabs(v), 3.0), 1.0 / 3); };   // clean until loud, then soft
+            auto sat = [](double v) { return std::fabs(v) < 0.02 ? v : v / std::cbrt(1 + std::fabs(v * v * v)); };   // clean until loud, then soft
             loudS += (loudT - loudS) * 0.0005;
             if (loudS > 0.001) {
                 // quiet running comes up the most, a flat-out pull sits right under the ceiling

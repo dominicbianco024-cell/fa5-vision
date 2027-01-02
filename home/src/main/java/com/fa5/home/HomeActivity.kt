@@ -213,13 +213,14 @@ class HomeActivity : Activity() {
     private fun pickOutput() {
         val a = ctl.audio; val t = a.to; fun m(i: Int) = if (t == i) "✓ " else ""
         val items = arrayOf("${m(0)}JBL over USB", "${m(1)}Car speakers", "${m(2)}JBL + car speakers", "Car speaker loudness next to the JBL: ${(a.carLevel * 100).toInt()}%  (tap to change)",
-            "${m(3)}Something else: AUX, Bluetooth…", "No sound? Run the sound test")
+            "${m(3)}Something else: AUX, Bluetooth…", "No sound? Run the sound test", "Sound details (processor ${(a.cpu * 100).toInt()}%)")
         AlertDialog.Builder(this, DLG).setTitle("Play engine sound through").setItems(items) { _, w ->
             when (w) {
                 0, 1, 2 -> { a.sendTo(w); if (a.needsOk()) a.usb.find()?.let { d -> a.usb.ask(d) } }
                 3 -> { val s = floatArrayOf(.15f, .25f, .35f, .5f, .75f, 1f); a.setCar(s.firstOrNull { it > a.carLevel + .01f } ?: s[0]); pickOutput() }
                 4 -> pickOther()
-                else -> soundTest()
+                5 -> soundTest()
+                else -> AlertDialog.Builder(this, DLG).setTitle("Sound details").setMessage(a.details()).setPositiveButton("OK", null).show()
             }
         }.show()
     }

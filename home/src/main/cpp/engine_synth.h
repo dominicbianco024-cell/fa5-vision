@@ -103,7 +103,7 @@ public:
     std::atomic<int> fired{0};        // bit per cylinder, set when it fires
     std::atomic<float> calPulse{0}, calInd{0};   // raw sizes, used only to calibrate
 
-    int fluidSteps = 1;
+    std::atomic<int> fluidSteps{1};   // gas steps per sample; 0 = one every other sample, for processors that can't keep up
 private:
     struct Impl;
     Impl* d;

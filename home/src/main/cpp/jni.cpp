@@ -1,5 +1,10 @@
 #include <jni.h>
 
+#include <sched.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdio>
 #include <string>
 
 #include "engine_synth.h"
@@ -16,7 +21,7 @@ JNIEXPORT void JNICALL Java_com_fa5_home_EngineNative_live(JNIEnv*, jclass, jlon
     Synth* s = S(h); s->rpm = rpm; s->ownRpm = own; s->throttle = thr; s->load = load; s->temp = warm; s->ignition = ign ? 1 : 0;
 }
 JNIEXPORT void JNICALL Java_com_fa5_home_EngineNative_mix(JNIEnv*, jclass, jlong h, jfloat vol, jfloat mix, jfloat loud, jint steps) {
-    Synth* s = S(h); s->volume = vol; s->mix = mix; s->loud = loud; s->fluidSteps = steps < 1 ? 1 : (steps > 3 ? 3 : steps);
+    Synth* s = S(h); s->volume = vol; s->mix = mix; s->loud = loud; s->fluidSteps = steps < 0 ? 0 : (steps > 3 ? 3 : steps);
 }
 JNIEXPORT void JNICALL Java_com_fa5_home_EngineNative_fx(JNIEnv* e, jclass, jlong h, jfloatArray a) {   // order: Synth::Fx
     jfloat v[Synth::FX_COUNT] = {};
@@ -36,6 +41,23 @@ JNIEXPORT jint JNICALL Java_com_fa5_home_EngineNative_read(JNIEnv* e, jclass, jl
     const jfloat v[2] = {S(h)->outLevel.load(), S(h)->turboSpin.load()};
     e->SetFloatArrayRegion(out, 0, 2, v);
     return S(h)->fired.exchange(0);
+}
+
+/** Call on the audio thread: keeps it on the quickest cores this unit has. Returns how many that is, 0 if it can't tell. */
+JNIEXPORT jint JNICALL Java_com_fa5_home_EngineNative_quickCores(JNIEnv*, jclass) {
+    // numbers too small to hear are zero: some processors slow to a crawl on them
+#if defined(__aarch64__)
+    { uint64_t c; __asm__ volatile("mrs %0, fpcr" : "=r"(c)); c |= 1u << 24; __asm__ volatile("msr fpcr, %0" : : "r"(c)); }
+#elif defined(__arm__)
+    { uint32_t c; __asm__ volatile("vmrs %0, fpscr" : "=r"(c)); c |= 1u << 24; __asm__ volatile("vmsr fpscr, %0" : : "r"(c)); }
+#elif defined(__SSE2__)
+    __builtin_ia32_ldmxcsr(__builtin_ia32_stmxcsr() | 0x8040);
+#endif
+    long f[32] = {}, top = 0; const int n = (int)std::min<long>(32, sysconf(_SC_NPROCESSORS_CONF));
+    for (int i = 0; i < n; ++i) { char p[96]; snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i); if (FILE* q = fopen(p, "r")) { if (fscanf(q, "%ld", &f[i]) != 1) f[i] = 0; fclose(q); } top = std::max(top, f[i]); }
+    if (top == 0) return 0;
+    cpu_set_t c; CPU_ZERO(&c); int k = 0; for (int i = 0; i < n; ++i) if (f[i] >= top * 95 / 100) { CPU_SET(i, &c); ++k; }
+    return k == 0 || k == n ? k : sched_setaffinity(0, sizeof c, &c) == 0 ? k : 0;
 }
 
 // ---- straight to a USB speaker. One audio thread uses these.

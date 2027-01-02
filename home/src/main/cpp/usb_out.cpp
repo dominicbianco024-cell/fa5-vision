@@ -57,7 +57,7 @@ struct UsbOut::Impl {
 
     struct Urb { usbdevfs_urb* u = nullptr; std::vector<uint8_t> mem, buf; bool fb = false, out = false; };
     std::vector<Urb> urbs; std::vector<Urb> fbs; std::deque<int> ready, freeList;
-    int inflight = 0, limit = 6, cur = -1, fill = 0, total = 0, late = 0, lost = 0; bool rolling = false, dead = false;
+    int inflight = 0, limit = 8, cur = -1, fill = 0, total = 0, late = 0, lost = 0; bool rolling = false, dead = false;
     double rsPos = 0; float h[4][2] = {};
 
     int ctl(unsigned long r, void* p) { return sys->ctl(fd, r, p); }

@@ -24,6 +24,7 @@ internal object EngineNative {
     @JvmStatic external fun fx(h: Long, v: FloatArray)
     @JvmStatic external fun render(h: Long, out: FloatArray, frames: Int)
     @JvmStatic external fun read(h: Long, out: FloatArray): Int
+    @JvmStatic external fun quickCores(): Int
     @JvmStatic external fun usbOpen(fd: Int, desc: ByteArray?): Long
     @JvmStatic external fun usbWrite(h: Long, buf: FloatArray, frames: Int): Int
     @JvmStatic external fun usbText(h: Long): String
@@ -243,15 +244,26 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
         brain.tick(System.currentTimeMillis())
         EngineNative.engine(h, brain.engine)
         EngineNative.live(h, brain.rpm, brain.carRpm, brain.throttle, brain.load, brain.warm, brain.ignition)
-        EngineNative.mix(h, volume, mix, if (loud) 1f else 0f, 1)
+        EngineNative.mix(h, volume, mix, if (loud) 1f else 0f, if (lite) 0 else 1)
         EngineNative.fx(h, fx)
         EngineNative.render(h, buf, FRAMES)
         fired = fired or EngineNative.read(h, info); level = info[0]; spool = info[1]
         busy += ((System.nanoTime() - t0) / BLOCK_NS - busy) * 0.02
+        // running out of processor sounds like stutter, so step down to the lighter model well before that
+        if (brain.engine != liteFor) { liteFor = brain.engine; lite = false; hot = 0; busy = minOf(busy, 0.5) }
+        hot = if (busy > 0.78) hot + 1 else 0
+        if (hot > 90) lite = true
     }
+    /** The lighter engine model is on because this unit's processor can't keep up with the full one. */
+    @Volatile var lite = false; private set
+    private var liteFor = -1; private var hot = 0; private var cores = 0
+    fun details() = "Engine: ${ENGINES[brain.engine].code}${if (lite) ", light model" else ""}\nProcessor: ${(busy * 100).toInt()}% of one core ($cores fast cores)\nPlaying on: $outName\n$usbInfo\nAndroid volume: ${volumeText()}\n${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}"
+
 
     private fun loop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+        cores = try { EngineNative.quickCores() } catch (_: Throwable) { 0 }
+        busy = 0.0; lite = false; hot = 0; liteFor = -1
         val h = EngineNative.create()
         try {
             while (running) {                        // one pass per opened output; plugging, unplugging or picking another lands back here
