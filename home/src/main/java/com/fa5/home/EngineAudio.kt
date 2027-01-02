@@ -25,7 +25,7 @@ internal object EngineNative {
     @JvmStatic external fun render(h: Long, out: FloatArray, frames: Int)
     @JvmStatic external fun read(h: Long, out: FloatArray): Int
     @JvmStatic external fun quickCores(): Int
-    @JvmStatic external fun usbOpen(fd: Int, desc: ByteArray?): Long
+    @JvmStatic external fun usbOpen(fd: Int, desc: ByteArray?, full: Boolean): Long
     @JvmStatic external fun usbWrite(h: Long, buf: FloatArray, frames: Int): Int
     @JvmStatic external fun usbText(h: Long): String
     @JvmStatic external fun usbClose(h: Long)
@@ -34,9 +34,9 @@ internal object EngineNative {
 /** Plays the simulated engine. One thread: read the car, simulate 5 ms of sound, hand it to the speaker. */
 class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, private val brain: SoundBrain) {
     @Volatile var volume = sp.getFloat("snd.vol2", 1f)
-    /** Pushed as loud as a small speaker goes, instead of the natural range between idle and flat out. */
-    @Volatile var loud = sp.getBoolean("snd.loud", true); private set
-    fun setLoud(on: Boolean) { loud = on; sp.edit().putBoolean("snd.loud", on).apply() }
+    /** 0 natural, 1 pushed for a small speaker, 2 everything for reach: deep bass traded for the range that carries, JBL's USB volume full. */
+    @Volatile var loud = sp.getInt("snd.loudness", if (sp.getBoolean("snd.loud", true)) 1 else 0).coerceIn(0, 2); private set
+    fun louder() { val was = loud; loud = (loud + 1) % 3; sp.edit().putInt("snd.loudness", loud).apply(); if (was == 2 || loud == 2) wake = true }
     @Volatile var mix = sp.getFloat("snd.mix", 0.8f)
 
     /** Every sound's settings, per car, indexed by [Fx]. */
@@ -61,7 +61,7 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
     @Volatile var to = sp.getInt("snd.to", JBL); private set
     fun sendTo(i: Int) { to = i; blocked = false; wake = true; sp.edit().putInt("snd.to", i).apply() }
     /** How loud the car's speakers are next to the JBL when both play. */
-    @Volatile var carLevel = sp.getFloat("snd.car", 0.35f); private set
+    @Volatile var carLevel = sp.getFloat("snd.car", 0.5f); private set
     fun setCar(v: Float) { carLevel = v; sp.edit().putFloat("snd.car", v).apply() }
     /** Drive the JBL with this app's own USB driver. Off = let Android do it. */
     @Volatile var direct = sp.getBoolean("snd.direct", true); private set
@@ -81,8 +81,18 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
         Way(AudioAttributes.USAGE_MEDIA, false, false, true),
         Way(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE, false, false, true),
     )
-    @Volatile var carWay = sp.getInt("snd.carway", 1).coerceIn(0, 3); private set
-    fun useCarWay(i: Int) { carWay = i; wake = true; sp.edit().putInt("snd.carway", i).apply() }
+    /** Ways to the car's own speakers, best bet first: exactly what a music app does, then each output by name, then as navigation. */
+    class CarRoute(val name: String, val way: Way, val pick: EngineAudio.() -> AudioDeviceInfo?)
+    val carRoutes = listOf(
+        CarRoute("like a music app", ways[2]) { null },
+        CarRoute("head unit speakers", ways[2]) { speaker() },
+        CarRoute("the unit's own output", ways[2]) { outputs().firstOrNull { !isUsb(it) && it.type !in KNOWN } },
+        CarRoute("AUX / line out", ways[2]) { outputs().firstOrNull { it.type == AudioDeviceInfo.TYPE_AUX_LINE || it.type == AudioDeviceInfo.TYPE_LINE_ANALOG || it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET } },
+        CarRoute("like navigation", ways[3]) { null },
+    )
+    @Volatile var carRoute = sp.getInt("snd.carroute", 0).coerceIn(0, 4); private set
+    fun useCarRoute(i: Int) { carRoute = i; wake = true; sp.edit().putInt("snd.carroute", i).apply() }
+    @Volatile private var carInfo = ""
 
     private val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var thread: Thread? = null
@@ -115,9 +125,10 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
     private fun takeFocus(w: Way) {
         val r = AudioFocusRequest.Builder(if (w.focus) AudioManager.AUDIOFOCUS_GAIN else AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
             .setAudioAttributes(attrs(w)).setOnAudioFocusChangeListener { }.build()
-        focus = r; am.requestAudioFocus(r)
+        focus = r; focusOk = am.requestAudioFocus(r) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
     }
 
+    private var focusOk = false
     private fun dropFocus() { focus?.let { if (Build.VERSION.SDK_INT >= 26) am.abandonAudioFocusRequest(it) }; focus = null }
 
     private fun attrs(w: Way) = AudioAttributes.Builder().setUsage(w.usage).setContentType(if (w.usage == AudioAttributes.USAGE_MEDIA) AudioAttributes.CONTENT_TYPE_MUSIC else AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
@@ -148,7 +159,7 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
         say("1: " + if (d == null) "no USB speaker found" else if (!usb.allowed(d)) "not allowed to use ${usb.name(d)}" else try {
             val c = usb.open(d)
             if (c == null) "couldn't open ${usb.name(d)}" else try {
-                val u = EngineNative.usbOpen(c.fileDescriptor, c.rawDescriptors)
+                val u = EngineNative.usbOpen(c.fileDescriptor, c.rawDescriptors, loud == 2)
                 if (u == 0L) EngineNative.usbText(0) else {
                     val f = beeps(1); val b = FloatArray(FRAMES * 2); var r = 0; var i = 0
                     while (i < f.size && r >= 0) { System.arraycopy(f, i, b, 0, b.size); r = EngineNative.usbWrite(u, b, FRAMES); i += b.size }
@@ -159,7 +170,13 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
         Thread.sleep(if (d == null) 200 else 1800)          // the head unit needs a moment to find the speaker again
         val dev = outputs().firstOrNull { isUsb(it) }
         if (dev == null) say("2: Android sees no USB speaker") else { raise(); viaAndroid(2, ways[1], dev, say) }
-        for (i in 3..5) viaAndroid(i, ways[i - 2], carDevice(), say)
+        val hold = Hold()
+        try {
+            for ((i, c) in carRoutes.withIndex()) {
+                val out = c.pick(this)
+                if (out == null && i in 1..3) say("${i + 3}: ${c.name}, this unit has none") else viaAndroid(i + 3, c.way, out ?: if (outputs().any { isUsb(it) }) speaker() else null, say)
+            }
+        } finally { hold.release() }
     }
     private fun viaAndroid(n: Int, w: Way, dev: AudioDeviceInfo?, say: (String) -> Unit) {
         var t: AudioTrack? = null
@@ -168,7 +185,7 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
             t = open(w); if (dev != null) t.preferredDevice = dev
             t.play()
             val f = beeps(n); val p = ShortArray(f.size) { (f[it] * 32767).toInt().toShort() }; val half = RATE / 5 * 2
-            t.write(p, 0, half); Thread.sleep(60); say("$n: " + (t.routedDevice?.let { label(it) } ?: "nowhere")); t.write(p, half, p.size - half)
+            t.write(p, 0, half); Thread.sleep(60); say("$n: " + (t.routedDevice?.let { label(it) } ?: "nowhere") + if (w.focus && !focusOk) " (unit refused focus)" else ""); t.write(p, half, p.size - half)
             Thread.sleep(600)
         } catch (e: Exception) { say("$n: refused (${e.message ?: e.javaClass.simpleName})"); Thread.sleep(400) }
         finally { try { t?.stop(); t?.release() } catch (_: Exception) { }; dropFocus() }
@@ -195,7 +212,21 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
     fun chosen(): String = sp.getString("snd.out", "") ?: ""
     fun isChosen(d: AudioDeviceInfo) = key(d) == chosen()
 
-    private fun carDevice(): AudioDeviceInfo? { val o = outputs(); return o.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } ?: o.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUS } }
+    private fun speaker(): AudioDeviceInfo? { val o = outputs(); return o.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } ?: o.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUS } }
+    /** Null lets the head unit choose, which is right as long as it can't choose the USB speaker. */
+    private fun carDevice(): AudioDeviceInfo? = carRoutes[carRoute].pick(this) ?: if (outputs().any { isUsb(it) }) speaker() else null
+
+    /** The unit's own volume sits at zero for the speakers on some units after a USB speaker was in charge. */
+    private fun notMuted() { try { if (am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) { am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0); if (am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) am.setStreamVolume(AudioManager.STREAM_MUSIC, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC) / 2, 0) } } catch (_: Exception) { } }
+
+    /** Takes the JBL away from Android without playing on it, so everything else goes back to the car's speakers. */
+    private inner class Hold {
+        private var c: android.hardware.usb.UsbDeviceConnection? = null; private var u = 0L
+        init { usb.find()?.let { d -> if (direct && usb.allowed(d)) { c = usb.open(d); c?.let { u = EngineNative.usbOpen(it.fileDescriptor, it.rawDescriptors, false) } } }; if (u != 0L) usbGone { true } }
+        fun release() { if (u != 0L) EngineNative.usbClose(u); u = 0L; c?.close(); c = null }
+    }
+    /** Android takes a moment to notice the JBL is no longer its to play on. */
+    private fun usbGone(go: () -> Boolean) { for (i in 0 until 30) { if (!go() || outputs().none { isUsb(it) }) break; Thread.sleep(100) }; if (go()) Thread.sleep(150) }
 
     /** What Android should play through, when it is Android doing the playing. */
     private fun wanted(): AudioDeviceInfo? = when (to) {
@@ -244,7 +275,7 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
         brain.tick(System.currentTimeMillis())
         EngineNative.engine(h, brain.engine)
         EngineNative.live(h, brain.rpm, brain.carRpm, brain.throttle, brain.load, brain.warm, brain.ignition)
-        EngineNative.mix(h, volume, mix, if (loud) 1f else 0f, if (lite) 0 else 1)
+        EngineNative.mix(h, volume, mix, loud.toFloat(), if (lite) 0 else 1)
         EngineNative.fx(h, fx)
         EngineNative.render(h, buf, FRAMES)
         fired = fired or EngineNative.read(h, info); level = info[0]; spool = info[1]
@@ -257,7 +288,7 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
     /** The lighter engine model is on because this unit's processor can't keep up with the full one. */
     @Volatile var lite = false; private set
     private var liteFor = -1; private var hot = 0; private var cores = 0
-    fun details() = "Engine: ${ENGINES[brain.engine].code}${if (lite) ", light model" else ""}\nProcessor: ${(busy * 100).toInt()}% of one core ($cores fast cores)\nPlaying on: $outName\n$usbInfo\nAndroid volume: ${volumeText()}\n${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}"
+    fun details() = "Engine: ${ENGINES[brain.engine].code}${if (lite) ", light model" else ""}\nProcessor: ${(busy * 100).toInt()}% of one core ($cores fast cores)\nPlaying on: $outName\n$usbInfo\n${if (carInfo.isEmpty()) "" else "Car speakers: $carInfo\\n"}Android volume: ${volumeText()}\n${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}"
 
 
     private fun loop() {
@@ -294,7 +325,7 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
         val c = usb.open(d) ?: return block("couldn't open the JBL, replug it")
         var u = 0L; var car: CarFeed? = null; val t0 = System.currentTimeMillis(); var r = 0
         try {
-            u = EngineNative.usbOpen(c.fileDescriptor, c.rawDescriptors)
+            u = EngineNative.usbOpen(c.fileDescriptor, c.rawDescriptors, loud == 2)
             if (u == 0L) return block(EngineNative.usbText(0))
             usbInfo = EngineNative.usbText(u); note = ""
             outName = if (to == BOTH) "JBL + CAR" else "JBL"
@@ -320,12 +351,14 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
         fun stop() { live = false; try { th.join(500) } catch (_: InterruptedException) { } }
         private fun run() {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-            val way = ways[carWay]; val out = ShortArray(FRAMES * 2)
+            val route = carRoutes[carRoute]; val way = route.way; val out = ShortArray(FRAMES * 2)
             while (live && running) {
                 var t: AudioTrack? = null
                 try {
+                    usbGone { live && running }; notMuted()
                     if (way.focus) takeFocus(way)
-                    t = open(way, false); carDevice()?.let { d -> t.preferredDevice = d }; t.play()
+                    t = open(way, false); val dev = carDevice(); if (dev != null) t.preferredDevice = dev
+                    t.play(); var blocks = 0
                     var r = -1.0; var avg = HOLD.toDouble(); var g = carLevel
                     while (live && running) {
                         val have = w - r
@@ -340,9 +373,14 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
                                 r += step
                             }
                         }
-                        if (t.write(out, 0, out.size) < 0) break
+                        val sent = t.write(out, 0, out.size); if (sent < 0) { carInfo = "closed ($sent), trying again"; break }
+                        if (++blocks % 200 == 40) {
+                            val real = t.routedDevice
+                            carInfo = "${route.name}, going to ${real?.let { label(it) } ?: "nowhere"}${if (way.focus && !focusOk) ", unit refused focus" else ""}, loudness ${(carLevel * 100).toInt()}%"
+                            if (isUsb(real)) break                // still stuck on the JBL's old Android output: start over
+                        }
                     }
-                } catch (_: Exception) { } finally { try { t?.pause(); t?.flush(); t?.release() } catch (_: Exception) { }; dropFocus() }
+                } catch (e: Exception) { carInfo = "failed: ${e.message ?: e.javaClass.simpleName}" } finally { try { t?.pause(); t?.flush(); t?.release() } catch (_: Exception) { }; dropFocus() }
                 if (live && running) Thread.sleep(300)
             }
         }
@@ -350,9 +388,10 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
 
     /** Through Android: the car's speakers, AUX, Bluetooth, or USB when this app can't drive it. */
     private fun toAndroid(h: Long) {
-        val w = if (to == OTHER) ways[0] else if (isUsb(wanted())) ways[0] else ways[carWay]
-        var track: AudioTrack? = null
+        var track: AudioTrack? = null; val hold = if (to == CAR) Hold() else null
+        val w = if (to == OTHER || isUsb(wanted())) ways[0] else carRoutes[carRoute].way
         try {
+            if (to == CAR) notMuted()
             if (w.focus) takeFocus(w)
             val buf = FloatArray(FRAMES * 2); val pcm = ShortArray(FRAMES * 2); var n = 0
             var float = w.float
@@ -379,7 +418,7 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
             }
         } finally {
             try { track?.pause(); track?.flush(); track?.release() } catch (_: Exception) { }
-            dropFocus()
+            dropFocus(); hold?.release()
         }
     }
     private var fails = 0
@@ -387,6 +426,7 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
     companion object {
         const val JBL = 0; const val CAR = 1; const val BOTH = 2; const val OTHER = 3
         private const val RATE = 48000; private const val FRAMES = 256; private const val BLOCK_NS = FRAMES * 1e9 / RATE
+        private val KNOWN = setOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUS, AudioDeviceInfo.TYPE_AUX_LINE, AudioDeviceInfo.TYPE_LINE_ANALOG, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_HDMI)
         private const val CAP = 16384; private const val HOLD = 2400     // car speakers run 50 ms behind the ring's write head
     }
 }

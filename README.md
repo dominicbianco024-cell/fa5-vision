@@ -23,7 +23,7 @@ Everything runs on the head unit with no internet: ONNX Runtime on the CPU, with
 - **TUNE** has one tab per sound: exhaust, intake, turbo, blow-off, supercharger, burble, pops + bangs, mechanical. Each has its own sliders (burble: loudness, aggression, start rpm, length, tone, decel / shifts), and every car keeps its own settings. 100% is the real car; sounds a car never had can be added. `Fx` in `SoundBrain.kt` and `Synth::Fx` in `engine_synth.h` must stay in the same order.
 - **MY K20** plays no engine at all. It only adds burble, pops, turbo, blow-off, supercharger and gear whine over the real car.
 - **Output**: JBL over USB, car speakers, or both. The JBL is driven by the app's own USB audio driver (`usb_out.cpp`), because this head unit's USB audio never reaches the speaker. `tools/usb_out/test.cpp` runs it against a pretend speaker.
-- **Loudness** (in the page's menu) is MAX by default: a look-ahead limiter and a sub-bass cut get the most out of a small party speaker. Natural keeps the real gap between idle and flat out.
+- **Loudness** (in the page's menu) is MAX by default: a look-ahead limiter and a sub-bass cut get the most out of a small party speaker. LOUDEST also trades deep bass for the range that carries and turns the JBL's USB volume all the way up. Natural keeps the real gap between idle and flat out.
 - No recordings ship in the app. Real cars were only measured (tone balance and texture) so the simulator could be set to match; the reverb is generated too.
 - Gas-flow and combustion equations come from [engine-sim](https://github.com/ange-yaghi/engine-sim) by Ange Yaghi (MIT, licence in `home/src/main/assets/engine_sound`).
 

@@ -14,8 +14,9 @@ struct UsbSys {
 
 class UsbOut {
 public:
-    /** [fd] from UsbDeviceConnection, [desc] its raw descriptors. Null with [err] filled in when it can't be used. */
-    static UsbOut* open(int fd, const uint8_t* desc, int len, std::string& err, const UsbSys* sys = nullptr);
+    /** [fd] from UsbDeviceConnection, [desc] its raw descriptors. Null with [err] filled in when it can't be used.
+     *  [full] turns the speaker's USB volume all the way up instead of stopping a little short. */
+    static UsbOut* open(int fd, const uint8_t* desc, int len, std::string& err, const UsbSys* sys = nullptr, bool full = false);
     ~UsbOut();
     /** Stereo floats at 48 kHz. Blocks until there is room, like an audio track. 0, or -errno when the speaker is gone. */
     int write(const float* stereo, int frames);

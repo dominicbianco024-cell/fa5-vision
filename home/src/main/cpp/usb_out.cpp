@@ -53,7 +53,7 @@ struct UsbOut::Impl {
     int ver = 1, acIf = -1, speed = 3, rate = 48000, clock = 0;
     std::vector<Alt> alts; std::map<int, Unit> units; std::vector<int> audioIfs, claimed;
     Alt a; double perPkt = 0, nominal = 0, acc = 0; int pps = 1000, pkts = 4, frame = 4, maxFrames = 0;
-    std::string vol;
+    std::string vol; bool full = false;
 
     struct Urb { usbdevfs_urb* u = nullptr; std::vector<uint8_t> mem, buf; bool fb = false, out = false; };
     std::vector<Urb> urbs; std::vector<Urb> fbs; std::deque<int> ready, freeList;
@@ -137,7 +137,7 @@ struct UsbOut::Impl {
                     if (ver == 2) { ok = control(0xA1, 2, 0x0200 | c, w, q, 8) >= 8; lo = (int16_t)u16(q + 2); hi = (int16_t)u16(q + 4); ok = ok && control(0xA1, 1, 0x0200 | c, w, q, 2) >= 2; now = (int16_t)u16(q); }
                     else { ok = control(0xA1, 0x82, 0x0200 | c, w, q, 2) >= 2; lo = (int16_t)u16(q); ok = ok && control(0xA1, 0x83, 0x0200 | c, w, q, 2) >= 2; hi = (int16_t)u16(q); ok = ok && control(0xA1, 0x81, 0x0200 | c, w, q, 2) >= 2; now = (int16_t)u16(q); }
                     if (!ok || hi <= lo) continue;
-                    const int want = std::max<int>(lo, std::min<int>(hi, 0) - 6 * 256);      // close to full, with the speaker's own knob in charge
+                    const int want = full ? hi : std::max<int>(lo, std::min<int>(hi, 0) - 6 * 256);      // close to full, with the speaker's own knob in charge
                     if (now < want) { uint8_t z[2] = {(uint8_t)(want & 255), (uint8_t)(want >> 8 & 255)}; control(0x21, 1, 0x0200 | c, w, z, 2); }
                     snprintf(s, sizeof s, " vol%d %d dB%s", c, now / 256, now < want ? " raised" : ""); vol += s;
                 }
@@ -290,8 +290,8 @@ struct UsbOut::Impl {
     }
 };
 
-UsbOut* UsbOut::open(int fd, const uint8_t* desc, int len, std::string& err, const UsbSys* sys) {
-    UsbOut* o = new UsbOut(); o->d = new Impl(); Impl& d = *o->d; d.fd = fd; if (sys) d.sys = sys; d.raw.assign(desc, desc + std::max(0, len));
+UsbOut* UsbOut::open(int fd, const uint8_t* desc, int len, std::string& err, const UsbSys* sys, bool full) {
+    UsbOut* o = new UsbOut(); o->d = new Impl(); Impl& d = *o->d; d.fd = fd; d.full = full; if (sys) d.sys = sys; d.raw.assign(desc, desc + std::max(0, len));
     if (d.start(err)) return o;
     delete o; return nullptr;
 }

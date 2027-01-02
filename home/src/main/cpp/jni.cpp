@@ -62,10 +62,10 @@ JNIEXPORT jint JNICALL Java_com_fa5_home_EngineNative_quickCores(JNIEnv*, jclass
 
 // ---- straight to a USB speaker. One audio thread uses these.
 static std::string usbErr;
-JNIEXPORT jlong JNICALL Java_com_fa5_home_EngineNative_usbOpen(JNIEnv* e, jclass, jint fd, jbyteArray desc) {
+JNIEXPORT jlong JNICALL Java_com_fa5_home_EngineNative_usbOpen(JNIEnv* e, jclass, jint fd, jbyteArray desc, jboolean full) {
     usbErr.clear(); if (!desc) { usbErr = "no device description"; return 0; }
     const jsize n = e->GetArrayLength(desc); std::string d((size_t)n, '\0'); e->GetByteArrayRegion(desc, 0, n, reinterpret_cast<jbyte*>(&d[0]));
-    return reinterpret_cast<jlong>(fa5::UsbOut::open(fd, reinterpret_cast<const uint8_t*>(d.data()), n, usbErr));
+    return reinterpret_cast<jlong>(fa5::UsbOut::open(fd, reinterpret_cast<const uint8_t*>(d.data()), n, usbErr, nullptr, full));
 }
 JNIEXPORT jint JNICALL Java_com_fa5_home_EngineNative_usbWrite(JNIEnv* e, jclass, jlong h, jfloatArray a, jint frames) {
     if (!h || e->GetArrayLength(a) < frames * 2) return -22;

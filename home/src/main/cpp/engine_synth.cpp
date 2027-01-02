@@ -407,7 +407,7 @@ struct Synth::Impl {
     Rng rng;
     // burble, pops and bangs run through an exhaust of their own, so no other slider touches them
     ExState px[2]; double popHold = 0; Biquad pCab[4], pBoost, pHp[2], pAir[2];
-    Limiter lim; Biquad subCut[2][2]; double loudS = 0;
+    Limiter lim; Biquad subCut[2][2], reach[2][3]; double loudS = 0, xS = 0;
     Biquad popEq[kEq];
     Biquad uBass[2], uGrowl[2], uRasp[2], uInt;
     Biquad inB1, inB2, inHp, bovB, turbB, mech1, mech2, cabL[2], cabR[2], outHp[2], tone[2], airLp[2], cabBoost;
@@ -907,7 +907,9 @@ struct Synth::Impl {
         double comp = 0; for (auto& c : cy) comp = std::max(comp, c.cyl.P() / ATM);
 
         // ------------------------------------------------------------------ mix
-        const double loudT = s->loud.load();
+        const double loudIn = s->loud.load(), loudT = std::min(loudIn, 1.0), outT = clampv(loudIn - 1, 0.0, 1.0);      // above 1: outdoors, everything for reach
+        xS += (outT - xS) * 0.05;
+        for (int k = 0; k < 2; ++k) { reach[k][0].peak(55, 0.8, -7 * xS, kRate); reach[k][1].peak(700, 0.5, 3 * xS, kRate); reach[k][2].peak(2300, 0.6, 6 * xS, kRate); }
         const double mixT = s->mix.load(), indT = s->induction.load(), volT_ = s->volume.load();
         const double warm = s->temp.load();
         // a level slider: off .. the real car at half way .. well past it at the top
@@ -992,8 +994,9 @@ struct Synth::Impl {
             loudS += (loudT - loudS) * 0.0005;
             if (loudS > 0.001) {
                 // quiet running comes up the most, a flat-out pull sits right under the ceiling
-                const double push = 0.8 * (1 + loudS * 2.6);
+                const double push = 0.8 * (1 + loudS * 2.6) * (1 + 0.7 * xS);
                 L = subCut[0][1].f(subCut[0][0].f(L)) * push * fade; Rr = subCut[1][1].f(subCut[1][0].f(Rr)) * push * fade;
+                if (xS > 0.001) { L = reach[0][2].f(reach[0][1].f(reach[0][0].f(L))); Rr = reach[1][2].f(reach[1][1].f(reach[1][0].f(Rr))); }
                 L = 1.35 * sat(L / 1.35); Rr = 1.35 * sat(Rr / 1.35);
                 lim.run(L, Rr, 0.97); L *= volS; Rr *= volS;
             } else { L = sat(L * volS * 0.8 * fade) * 0.98; Rr = sat(Rr * volS * 0.8 * fade) * 0.98; }

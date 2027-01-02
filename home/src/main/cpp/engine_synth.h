@@ -80,7 +80,7 @@ public:
     std::atomic<float> load{0};       // 0..1 manifold filling
     std::atomic<float> temp{1};       // 0 cold .. 1 warm
     std::atomic<float> volume{0.8f};
-    std::atomic<float> loud{0};       // 1 = as loud as a small speaker can go: pushed into a limiter, sub-bass it can't play removed
+    std::atomic<float> loud{0};       // 1 = pushed into a limiter, sub-bass a small speaker can't play removed; 2 = also traded for the range that carries
     std::atomic<float> mix{0.7f};     // 0 cabin .. 1 tailpipe
     std::atomic<float> induction{0.6f};
     // every sound on its own slider. 0..1 unless noted; for the sounds a car really has, 0.5 = as the real car

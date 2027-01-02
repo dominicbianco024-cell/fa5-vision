@@ -235,7 +235,7 @@ class HomeActivity : Activity() {
         val a = ctl.audio; val jbl = a.usb.find()
         if (jbl != null && !a.usb.allowed(jbl)) { a.usb.ask(jbl) { ok -> runOnUiThread { if (ok) soundTest() else toast("The test needs you to allow the JBL") } }; return }
         val was = a.running; val log = StringBuilder()
-        val head = "JBL: 1 or 2 beeps.  Car speakers: 3, 4 or 5 beeps.\nRemember which ones you hear."
+        val head = "JBL: 1 or 2 beeps.  Car speakers: 3 to 7 beeps.\nRemember which ones you hear."
         val d = AlertDialog.Builder(this, DLG).setTitle("Sound test: count the beeps").setMessage(head).setCancelable(false).show()
         Thread {
             try { a.test { line -> runOnUiThread { log.append(line).append("\n"); d.setMessage("$head\n\n$log") } } } catch (e: Throwable) { log.append("test stopped: ${e.message}\n") }
@@ -246,9 +246,9 @@ class HomeActivity : Activity() {
                 AlertDialog.Builder(this, DLG).setTitle("What came out of the JBL?").setCancelable(false).setItems(arrayOf("1 beep", "2 beeps", "Both", "Nothing", "Play it again")) { _, j ->
                     if (j == 4) { soundTest(); return@setItems }
                     if (j < 3) a.useDirect(j != 1)
-                    AlertDialog.Builder(this, DLG).setTitle("Lowest number from the car speakers?").setCancelable(false).setItems(arrayOf("3 beeps", "4 beeps", "5 beeps", "Nothing")) { _, c ->
-                        if (c < 3) a.useCarWay(c + 1)
-                        if (j == 3) report() else { toast("Saved. Hold GAS"); if (was) Hub.soundOn(this, true) }
+                    AlertDialog.Builder(this, DLG).setTitle("Lowest number from the car speakers?").setCancelable(false).setItems(arrayOf("3 beeps", "4 beeps", "5 beeps", "6 beeps", "7 beeps", "Nothing")) { _, c ->
+                        if (c < 5) a.useCarRoute(c)
+                        if (j == 3 || c == 5) report() else { toast("Saved. Hold GAS"); if (was) Hub.soundOn(this, true) }
                     }.show()
                 }.show()
             }
@@ -259,7 +259,7 @@ class HomeActivity : Activity() {
         val s = ctl.sp; val demo = s.getBoolean("demo", false)
         val items = arrayOf(
             if (ctl.snd.realRpm) "Revs: same rpm as my car  (tap to scale)" else "Revs: scaled, my redline = their redline  (tap for same rpm)",
-            if (ctl.audio.loud) "Loudness: MAX, for small speakers  (tap for natural)" else "Loudness: natural  (tap for MAX)",
+            "Loudness: ${arrayOf("natural  (tap for MAX)", "MAX  (tap for LOUDEST)", "LOUDEST  (tap for natural)")[ctl.audio.loud]}",
             "Demo drive (no car needed): ${if (demo) "ON" else "off"}",
             "No sound? Run the sound test",
             "My car: ${ctl.brain.car.full}",
@@ -269,7 +269,7 @@ class HomeActivity : Activity() {
         AlertDialog.Builder(this, DLG).setTitle("Engine sound").setItems(items) { _, w ->
             when (w) {
                 0 -> ctl.setRealRpm(!ctl.snd.realRpm)
-                1 -> ctl.audio.setLoud(!ctl.audio.loud)
+                1 -> { ctl.audio.louder(); toast(arrayOf("Natural", "MAX", "LOUDEST. Turn the JBL up slowly")[ctl.audio.loud]) }
                 2 -> { s.edit().putBoolean("demo", !demo).apply(); ctl.restart() }
                 3 -> soundTest()
                 4, 5 -> gaugeMenu()
