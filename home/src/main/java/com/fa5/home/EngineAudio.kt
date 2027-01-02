@@ -59,7 +59,7 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
 
     /** 0 the JBL over USB, 1 the car's speakers, 2 both with the JBL in front, 3 another output picked from Android's list. */
     @Volatile var to = sp.getInt("snd.to", JBL); private set
-    fun sendTo(i: Int) { to = i; blocked = false; wake = true; sp.edit().putInt("snd.to", i).apply() }
+    fun sendTo(i: Int) { to = i; hop = 0; blocked = false; wake = true; sp.edit().putInt("snd.to", i).apply() }
     /** How loud the car's speakers are next to the JBL when both play. */
     @Volatile var carLevel = sp.getFloat("snd.car", 0.5f); private set
     fun setCar(v: Float) { carLevel = v; sp.edit().putFloat("snd.car", v).apply() }
@@ -69,7 +69,7 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
     @Volatile var usbInfo = ""; private set
     @Volatile private var wake = false
     @Volatile private var blocked = false       // the driver couldn't take the speaker; try again after a replug
-    val usb = UsbSpeaker(ctx) { blocked = false; wake = true }
+    val usb = UsbSpeaker(ctx) { blocked = false; hop = 0; wake = true }
     /** The speaker is plugged in but Android hasn't been told this app may use it. */
     fun needsOk() = (to == JBL || to == BOTH) && direct && usb.find()?.let { !usb.allowed(it) } == true
 
@@ -80,6 +80,7 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
         Way(AudioAttributes.USAGE_MEDIA, false, false, false),
         Way(AudioAttributes.USAGE_MEDIA, false, false, true),
         Way(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE, false, false, true),
+        Way(AudioAttributes.USAGE_ALARM, false, false, true),
     )
     /** Ways to the car's own speakers, best bet first: exactly what a music app does, then each output by name, then as navigation. */
     class CarRoute(val name: String, val way: Way, val pick: EngineAudio.() -> AudioDeviceInfo?)
@@ -89,10 +90,17 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
         CarRoute("the unit's own output", ways[2]) { outputs().firstOrNull { !isUsb(it) && it.type !in KNOWN } },
         CarRoute("AUX / line out", ways[2]) { outputs().firstOrNull { it.type == AudioDeviceInfo.TYPE_AUX_LINE || it.type == AudioDeviceInfo.TYPE_LINE_ANALOG || it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET } },
         CarRoute("like navigation", ways[3]) { null },
+        CarRoute("like an alarm", ways[4]) { null },
     )
-    @Volatile var carRoute = sp.getInt("snd.carroute", 0).coerceIn(0, 4); private set
-    fun useCarRoute(i: Int) { carRoute = i; wake = true; sp.edit().putInt("snd.carroute", i).apply() }
+    @Volatile var carRoute = sp.getInt("snd.carroute", 0).coerceIn(0, 5); private set
+    fun useCarRoute(i: Int) { carRoute = i; hop = 0; wake = true; sp.edit().putInt("snd.carroute", i).apply() }
     @Volatile private var carInfo = ""
+    private val fallback = listOf(1, 5, 4, 2, 3)
+    @Volatile private var hop = 0
+    private fun carNow() = if (hop == 0) carRoutes[carRoute] else carRoutes[fallback[(hop - 1).coerceAtMost(fallback.size - 1)]]
+    private fun nextRoute(): Boolean { if (hop >= fallback.size) return false; hop++; if (fallback[hop - 1] == carRoute) return nextRoute(); return true }
+    fun usbLeftAlone() = try { android.provider.Settings.Secure.getInt(ctx.contentResolver, "usb_audio_automatic_routing_disabled", 0) == 1 } catch (_: Exception) { false }
+    fun androidHasJbl() = outputs().any { isUsb(it) }
 
     private val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var thread: Thread? = null
@@ -174,7 +182,7 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
         try {
             for ((i, c) in carRoutes.withIndex()) {
                 val out = c.pick(this)
-                if (out == null && i in 1..3) say("${i + 3}: ${c.name}, this unit has none") else viaAndroid(i + 3, c.way, out ?: if (outputs().any { isUsb(it) }) speaker() else null, say)
+                if (out == null && i in 1..3) say("${i + 3}: ${c.name}, this unit has none") else { notMuted(c.way); viaAndroid(i + 3, c.way, out ?: if (i != 5 && outputs().any { isUsb(it) }) speaker() else null, say) }
             }
         } finally { hold.release() }
     }
@@ -214,10 +222,10 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
 
     private fun speaker(): AudioDeviceInfo? { val o = outputs(); return o.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } ?: o.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUS } }
     /** Null lets the head unit choose, which is right as long as it can't choose the USB speaker. */
-    private fun carDevice(): AudioDeviceInfo? = carRoutes[carRoute].pick(this) ?: if (outputs().any { isUsb(it) }) speaker() else null
+    private fun carDevice(): AudioDeviceInfo? { val c = carNow(); return c.pick(this) ?: if (c.way.usage != AudioAttributes.USAGE_ALARM && outputs().any { isUsb(it) }) speaker() else null }
 
     /** The unit's own volume sits at zero for the speakers on some units after a USB speaker was in charge. */
-    private fun notMuted() { try { if (am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) { am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0); if (am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) am.setStreamVolume(AudioManager.STREAM_MUSIC, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC) / 2, 0) } } catch (_: Exception) { } }
+    private fun notMuted(w: Way) { val st = if (w.usage == AudioAttributes.USAGE_ALARM) AudioManager.STREAM_ALARM else AudioManager.STREAM_MUSIC; try { if (am.getStreamVolume(st) == 0) { am.adjustStreamVolume(st, AudioManager.ADJUST_UNMUTE, 0); if (am.getStreamVolume(st) == 0) am.setStreamVolume(st, am.getStreamMaxVolume(st) / 2, 0) } } catch (_: Exception) { } }
 
     /** Takes the JBL away from Android without playing on it, so everything else goes back to the car's speakers. */
     private inner class Hold {
@@ -226,7 +234,7 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
         fun release() { if (u != 0L) EngineNative.usbClose(u); u = 0L; c?.close(); c = null }
     }
     /** Android takes a moment to notice the JBL is no longer its to play on. */
-    private fun usbGone(go: () -> Boolean) { for (i in 0 until 30) { if (!go() || outputs().none { isUsb(it) }) break; Thread.sleep(100) }; if (go()) Thread.sleep(150) }
+    private fun usbGone(go: () -> Boolean) { for (i in 0 until 10) { if (!go() || outputs().none { isUsb(it) }) break; Thread.sleep(100) }; if (go()) Thread.sleep(150) }
 
     /** What Android should play through, when it is Android doing the playing. */
     private fun wanted(): AudioDeviceInfo? = when (to) {
@@ -288,7 +296,7 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
     /** The lighter engine model is on because this unit's processor can't keep up with the full one. */
     @Volatile var lite = false; private set
     private var liteFor = -1; private var hot = 0; private var cores = 0
-    fun details() = "Engine: ${ENGINES[brain.engine].code}${if (lite) ", light model" else ""}\nProcessor: ${(busy * 100).toInt()}% of one core ($cores fast cores)\nPlaying on: $outName\n$usbInfo\n${if (carInfo.isEmpty()) "" else "Car speakers: $carInfo\\n"}Android volume: ${volumeText()}\n${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}"
+    fun details() = "Engine: ${ENGINES[brain.engine].code}${if (lite) ", light model" else ""}\nProcessor: ${(busy * 100).toInt()}% of one core ($cores fast cores)\nPlaying on: $outName\n$usbInfo\n${if (carInfo.isEmpty()) "" else "Car speakers: $carInfo\\n"}USB routing: ${if (usbLeftAlone()) "freed (good)" else "still auto"}, Android ${if (androidHasJbl()) "holds" else "released"} JBL\nAndroid volume: ${volumeText()}\n${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}"
 
 
     private fun loop() {
@@ -351,11 +359,11 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
         fun stop() { live = false; try { th.join(500) } catch (_: InterruptedException) { } }
         private fun run() {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-            val route = carRoutes[carRoute]; val way = route.way; val out = ShortArray(FRAMES * 2)
+            val out = ShortArray(FRAMES * 2)
             while (live && running) {
-                var t: AudioTrack? = null
+                var t: AudioTrack? = null; val route = carNow(); val way = route.way
                 try {
-                    usbGone { live && running }; notMuted()
+                    if (hop == 0 && !usbLeftAlone()) usbGone { live && running }; notMuted(way)
                     if (way.focus) takeFocus(way)
                     t = open(way, false); val dev = carDevice(); if (dev != null) t.preferredDevice = dev
                     t.play(); var blocks = 0
@@ -377,7 +385,7 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
                         if (++blocks % 200 == 40) {
                             val real = t.routedDevice
                             carInfo = "${route.name}, going to ${real?.let { label(it) } ?: "nowhere"}${if (way.focus && !focusOk) ", unit refused focus" else ""}, loudness ${(carLevel * 100).toInt()}%"
-                            if (isUsb(real)) break                // still stuck on the JBL's old Android output: start over
+                            if (isUsb(real) && way.usage != AudioAttributes.USAGE_ALARM && nextRoute()) break      // the unit sent it to the JBL's old output: next route
                         }
                     }
                 } catch (e: Exception) { carInfo = "failed: ${e.message ?: e.javaClass.simpleName}" } finally { try { t?.pause(); t?.flush(); t?.release() } catch (_: Exception) { }; dropFocus() }
@@ -388,10 +396,10 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
 
     /** Through Android: the car's speakers, AUX, Bluetooth, or USB when this app can't drive it. */
     private fun toAndroid(h: Long) {
-        var track: AudioTrack? = null; val hold = if (to == CAR) Hold() else null
-        val w = if (to == OTHER || isUsb(wanted())) ways[0] else carRoutes[carRoute].way
+        var track: AudioTrack? = null; val hold = if (to == CAR && !usbLeftAlone()) Hold() else null
+        val w = if (to == OTHER || (to != CAR && isUsb(wanted()))) ways[0] else carNow().way
         try {
-            if (to == CAR) notMuted()
+            if (to == CAR) notMuted(w)
             if (w.focus) takeFocus(w)
             val buf = FloatArray(FRAMES * 2); val pcm = ShortArray(FRAMES * 2); var n = 0
             var float = w.float
@@ -413,7 +421,7 @@ class EngineAudio(private val ctx: Context, private val sp: SharedPreferences, p
                     val u = t.underrunCount
                     if (u > under && size < t.bufferCapacityInFrames) { size = (size + FRAMES * 2).coerceAtMost(t.bufferCapacityInFrames); t.setBufferSizeInFrames(size) }
                     under = u
-                    if (n % 512 == 0 || n == 64) { route(t); fails = 0 }
+                    if (n % 512 == 0 || n == 64) { route(t); fails = 0; if (to == CAR && isUsb(t.routedDevice) && w.usage != AudioAttributes.USAGE_ALARM && nextRoute()) return }
                 }
             }
         } finally {
